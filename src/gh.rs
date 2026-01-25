@@ -24,8 +24,8 @@ pub struct GhPull {
     pub title: String,
     pub url: String,
     pub author: Option<GhUser>,
-    #[serde(rename = "headRepository")]
-    pub repository: GhRepo,
+    #[serde(default, rename = "headRepository")]
+    pub repository: Option<GhRepo>,
     #[serde(rename = "updatedAt")]
     pub updated_at: String,
     #[serde(default, rename = "isDraft")]
@@ -37,6 +37,8 @@ pub struct GhIssue {
     pub number: i64,
     pub title: String,
     pub url: String,
+    #[serde(default)]
+    pub repository: Option<GhRepo>,
     #[serde(rename = "updatedAt")]
     pub updated_at: String,
 }
@@ -58,8 +60,6 @@ pub fn list_review_requests() -> AppResult<Vec<GhPull>> {
         let pulls: Vec<GhPull> = serde_json::from_str(&cached)?;
         return Ok(pulls);
     }
-    // NOTE: gh CLI flags vary by version. Prefer --search to be compatible.
-    // Equivalent to "review requested from me".
     let output = Command::new("gh")
         .args([
             "pr",

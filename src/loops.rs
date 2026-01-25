@@ -41,13 +41,18 @@ pub fn build_loops(_policy: &Policy, opts: LoopsOptions) -> AppResult<LoopReport
         let pulls = list_review_requests()?;
         counts.insert("github_prs".to_string(), json!(pulls.len()));
         for pr in pulls {
+            let repo = pr
+                .repository
+                .as_ref()
+                .map(|value| format!(" ({})", value.name_with_owner))
+                .unwrap_or_default();
             items.push(LoopItem {
                 source: "github/pr".to_string(),
-                title: format!("{} ({})", pr.title, pr.repository.name_with_owner),
+                title: format!("{}{}", pr.title, repo),
                 url: Some(pr.url.clone()),
                 meta: json!({
                     "number": pr.number,
-                    "repo": pr.repository.name_with_owner,
+                    "repo": pr.repository.as_ref().map(|value| value.name_with_owner.clone()),
                     "author": pr.author.as_ref().map(|a| a.login.clone()),
                     "updatedAt": pr.updated_at,
                     "draft": pr.is_draft
