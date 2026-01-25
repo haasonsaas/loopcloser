@@ -1,6 +1,6 @@
 # LoopCloser
 
-Local loop-closing assistant that runs on your NUCs. One CLI (`lc`) + one minimal TUI.
+Local loop-closing assistant that runs on your homelab. One CLI (`lc`) + one minimal TUI.
 
 ## What it does (day-to-day useful)
 
@@ -67,6 +67,14 @@ cargo build --release
 
 Binary: `target/release/lc`
 
+## Agent-first design (JSON friendly)
+
+LoopCloser is built for agents and automations:
+
+- JSON output by default for every command
+- structured error objects (machine-readable `errorCode`, `field`, `expected`)
+- text output only when you explicitly pass `--text`
+
 ## Dependencies
 
 - `gh` CLI for GitHub loop sources (PRs, review requests, assigned issues)
@@ -84,7 +92,7 @@ LoopCloser creates a default policy file on first run:
 View it:
 
 ```bash
-lc policy --show --text
+lc policy --show
 ```
 
 ## Core commands
