@@ -1,0 +1,124 @@
+use crate::errors::AppResult;
+use crate::gh::{list_assigned_issues, list_review_requests};
+use crate::policy::Policy;
+use crate::things::{export_data, TaskRecord};
+use crate::types::{LoopItem, LoopReport};
+use crate::util::now_rfc3339;
+use chrono::{DateTime, Local};
+use serde_json::json;
+use std::collections::{HashMap, HashSet};
+
+pub struct LoopsOptions {
+    pub include_gh: bool,
+    pub include_things: bool,
+    pub waiting_days: i64,
+}
+
+pub fn build_loops(_policy: &Policy, opts: LoopsOptions) -> AppResult<LoopReport> {
+    let mut items: Vec<LoopItem> = Vec::new();
+    let mut counts = serde_json::Map::new();
+
+    if opts.include_gh {
+        let pulls = list_review_requests()?;
+        counts.insert("github_prs".to_string(), json!(pulls.len()));
+        for pr in pulls {
+            items.push(LoopItem {
+                source: "github/pr".to_string(),
+                title: format!("{} ({})", pr.title, pr.repository.name_with_owner),
+                url: Some(pr.url.clone()),
+                meta: json!({
+                    "number": pr.number,
+                    "repo": pr.repository.name_with_owner,
+                    "author": pr.author.as_ref().map(|a| a.login.clone()),
+                    "updatedAt": pr.updated_at,
+                    "draft": pr.is_draft
+                }),
+            });
+        }
+
+        let issues = list_assigned_issues()?;
+        counts.insert("github_issues".to_string(), json!(issues.len()));
+        for issue in issues {
+            items.push(LoopItem {
+                source: "github/issue".to_string(),
+                title: format!("{} ({})", issue.title, issue.repository.name_with_owner),
+                url: Some(issue.url.clone()),
+                meta: json!({
+                    "number": issue.number,
+                    "repo": issue.repository.name_with_owner,
+                    "updatedAt": issue.updated_at
+                }),
+            });
+        }
+    }
+
+    if opts.include_things {
+        let waiting_items = waiting_tasks(opts.waiting_days)?;
+        counts.insert("things_waiting".to_string(), json!(waiting_items.len()));
+        for item in waiting_items {
+            items.push(item);
+        }
+    }
+
+    Ok(LoopReport {
+        generated_at: now_rfc3339(),
+        items,
+        counts: serde_json::Value::Object(counts),
+    })
+}
+
+fn waiting_tasks(min_days: i64) -> AppResult<Vec<LoopItem>> {
+    let data = export_data()?;
+    let mut tag_map: HashMap<String, String> = HashMap::new();
+    for tag in data.tags {
+        tag_map.insert(tag.id, tag.title);
+    }
+    let mut task_tags: HashMap<String, HashSet<String>> = HashMap::new();
+    for task_tag in data.task_tags {
+        if let Some(tag_name) = tag_map.get(&task_tag.tag_id) {
+            task_tags
+                .entry(task_tag.task_id)
+                .or_default()
+                .insert(tag_name.to_lowercase());
+        }
+    }
+
+    let mut items = Vec::new();
+    for task in data.tasks {
+        if task.status != "incomplete" {
+            continue;
+        }
+        let tags = task_tags.get(&task.id);
+        if tags.map(|set| !set.contains("waiting")).unwrap_or(true) {
+            continue;
+        }
+        if let Some(age_days) = days_since(&task.updated_at) {
+            if age_days < min_days {
+                continue;
+            }
+            items.push(task_to_loop_item(&task, age_days));
+        }
+    }
+    Ok(items)
+}
+
+fn task_to_loop_item(task: &TaskRecord, age_days: i64) -> LoopItem {
+    LoopItem {
+        source: "things/waiting".to_string(),
+        title: task.title.clone(),
+        url: None,
+        meta: json!({
+            "id": task.id,
+            "updatedAt": task.updated_at,
+            "ageDays": age_days,
+            "bucket": task.bucket,
+        }),
+    }
+}
+
+fn days_since(value: &str) -> Option<i64> {
+    let parsed = DateTime::parse_from_rfc3339(value).ok()?;
+    let now: DateTime<Local> = Local::now();
+    let delta = now.signed_duration_since(parsed.with_timezone(&Local));
+    Some(delta.num_days())
+}

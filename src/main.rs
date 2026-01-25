@@ -1,0 +1,425 @@
+use clap::{Args, Parser, Subcommand};
+use std::path::PathBuf;
+
+use loopcloser::apply::{apply_proposal, ApplyOptions};
+use loopcloser::capture::{capture_text, CaptureOptions};
+use loopcloser::errors::{AppError, AppResult};
+use loopcloser::loops::{build_loops, LoopsOptions};
+use loopcloser::policy::{ensure_policy_file, Policy};
+use loopcloser::review::{build_review, ReviewOptions};
+use loopcloser::storage::{load_proposal, save_proposal};
+use loopcloser::things::{brief, nudge};
+use loopcloser::tui::{run_tui, TuiOptions};
+use loopcloser::types::{ApplyResult, Proposal};
+use loopcloser::util::read_stdin;
+use serde_json::json;
+
+#[derive(Parser)]
+#[command(name = "lc", version, about = "LoopCloser CLI")]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Distill inbox text into edits or proposals
+    Capture(CaptureOpts),
+    /// Apply a stored proposal
+    Apply(ApplyOpts),
+    /// Show loop radar items
+    Loops(LoopsOpts),
+    /// Merge things brief + loops + nudge
+    Brief(BriefOpts),
+    /// Weekly cleanup review
+    Review(ReviewOpts),
+    /// Minimal TUI
+    Tui(TuiOpts),
+    /// Show policy path or contents
+    Policy(PolicyOpts),
+}
+
+#[derive(Args, Clone)]
+struct OutputOpts {
+    /// Force JSON output
+    #[arg(long)]
+    json: bool,
+    /// Force text output
+    #[arg(long)]
+    text: bool,
+}
+
+#[derive(Args, Clone)]
+struct CaptureOpts {
+    /// Raw text input
+    text: Option<String>,
+    /// Read text from stdin
+    #[arg(long)]
+    stdin: bool,
+    /// Allow proposing new tasks
+    #[arg(long)]
+    create: bool,
+    /// Apply safe edits immediately
+    #[arg(long)]
+    apply: bool,
+    /// Target task id(s)
+    #[arg(long, value_name = "ID")]
+    target: Vec<String>,
+    /// Disable auto-matching by title
+    #[arg(long)]
+    no_auto: bool,
+    /// Override policy file path
+    #[arg(long)]
+    policy: Option<PathBuf>,
+    #[command(flatten)]
+    output: OutputOpts,
+}
+
+#[derive(Args, Clone)]
+struct ApplyOpts {
+    /// Proposal id
+    proposal_id: String,
+    /// Confirm dangerous changes (create, deadline, complete)
+    #[arg(long)]
+    confirm: bool,
+    /// Preview changes without writing
+    #[arg(long)]
+    dry_run: bool,
+    /// Override policy file path
+    #[arg(long)]
+    policy: Option<PathBuf>,
+    #[command(flatten)]
+    output: OutputOpts,
+}
+
+#[derive(Args, Clone)]
+struct LoopsOpts {
+    /// Disable GitHub loops
+    #[arg(long)]
+    no_gh: bool,
+    /// Disable Things loops
+    #[arg(long)]
+    no_things: bool,
+    /// Waiting tag age threshold
+    #[arg(long, default_value_t = 7)]
+    waiting_days: i64,
+    /// Override policy file path
+    #[arg(long)]
+    policy: Option<PathBuf>,
+    #[command(flatten)]
+    output: OutputOpts,
+}
+
+#[derive(Args, Clone)]
+struct BriefOpts {
+    /// Override policy file path
+    #[arg(long)]
+    policy: Option<PathBuf>,
+    #[command(flatten)]
+    output: OutputOpts,
+}
+
+#[derive(Args, Clone)]
+struct ReviewOpts {
+    /// Stale age threshold
+    #[arg(long, default_value_t = 14)]
+    stale_days: i64,
+    /// Waiting age threshold
+    #[arg(long, default_value_t = 7)]
+    waiting_days: i64,
+    /// Override policy file path
+    #[arg(long)]
+    policy: Option<PathBuf>,
+    #[command(flatten)]
+    output: OutputOpts,
+}
+
+#[derive(Args, Clone)]
+struct TuiOpts {
+    /// Disable GitHub loops
+    #[arg(long)]
+    no_gh: bool,
+    /// Disable Things loops
+    #[arg(long)]
+    no_things: bool,
+    /// Waiting tag age threshold
+    #[arg(long, default_value_t = 7)]
+    waiting_days: i64,
+    /// Override policy file path
+    #[arg(long)]
+    policy: Option<PathBuf>,
+}
+
+#[derive(Args, Clone)]
+struct PolicyOpts {
+    /// Print policy contents
+    #[arg(long)]
+    show: bool,
+    #[command(flatten)]
+    output: OutputOpts,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum OutputMode {
+    Json,
+    Text,
+}
+
+fn main() {
+    let cli = Cli::parse();
+    let cmd_name = command_name(&cli.command);
+    let result = match cli.command {
+        Commands::Capture(opts) => cmd_capture(opts),
+        Commands::Apply(opts) => cmd_apply(opts),
+        Commands::Loops(opts) => cmd_loops(opts),
+        Commands::Brief(opts) => cmd_brief(opts),
+        Commands::Review(opts) => cmd_review(opts),
+        Commands::Tui(opts) => cmd_tui(opts),
+        Commands::Policy(opts) => cmd_policy(opts),
+    };
+
+    if let Err(err) = result {
+        let output = err.to_output(cmd_name);
+        println!("{}", serde_json::to_string_pretty(&output).unwrap_or_else(|_| "{}".to_string()));
+        std::process::exit(1);
+    }
+}
+
+fn resolve_output(opts: &OutputOpts) -> OutputMode {
+    if opts.text {
+        OutputMode::Text
+    } else if opts.json {
+        OutputMode::Json
+    } else {
+        OutputMode::Json
+    }
+}
+
+fn cmd_capture(opts: CaptureOpts) -> AppResult<()> {
+    let policy = Policy::load(opts.policy)?;
+    let input = if opts.stdin || opts.text.is_none() {
+        read_stdin().map_err(|err| AppError::Other(err.into()))?
+    } else {
+        opts.text.unwrap_or_default()
+    };
+
+    let proposal = capture_text(
+        &input,
+        &policy,
+        CaptureOptions {
+            allow_create: opts.create,
+            auto_match: !opts.no_auto,
+            targets: opts.target,
+        },
+    )?;
+
+    let saved = save_proposal(&proposal)?;
+
+    if opts.apply {
+        let applied = apply_proposal(
+            &proposal,
+            ApplyOptions {
+                confirm: false,
+                dry_run: false,
+            },
+            &policy,
+        )?;
+        output_capture_applied(&proposal, &saved, &applied, resolve_output(&opts.output));
+    } else {
+        output_capture(&proposal, &saved, resolve_output(&opts.output));
+    }
+
+    Ok(())
+}
+
+fn cmd_apply(opts: ApplyOpts) -> AppResult<()> {
+    let policy = Policy::load(opts.policy)?;
+    let proposal = load_proposal(&opts.proposal_id)?;
+    let result = apply_proposal(
+        &proposal,
+        ApplyOptions {
+            confirm: opts.confirm,
+            dry_run: opts.dry_run,
+        },
+        &policy,
+    )?;
+    output_json_or_text(&result, resolve_output(&opts.output));
+    Ok(())
+}
+
+fn cmd_loops(opts: LoopsOpts) -> AppResult<()> {
+    let policy = Policy::load(opts.policy)?;
+    let report = build_loops(
+        &policy,
+        LoopsOptions {
+            include_gh: !opts.no_gh,
+            include_things: !opts.no_things,
+            waiting_days: opts.waiting_days,
+        },
+    )?;
+    output_json_or_text(&report, resolve_output(&opts.output));
+    Ok(())
+}
+
+fn cmd_brief(opts: BriefOpts) -> AppResult<()> {
+    let _policy = Policy::load(opts.policy)?;
+    let things_brief = brief()?;
+    let things_nudge = nudge()?;
+    let report = build_loops(
+        &_policy,
+        LoopsOptions {
+            include_gh: true,
+            include_things: true,
+            waiting_days: 7,
+        },
+    )?;
+
+    let output = serde_json::json!({
+        "thingsBrief": things_brief,
+        "loops": report,
+        "nudge": things_nudge
+    });
+    output_json_or_text(&output, resolve_output(&opts.output));
+    Ok(())
+}
+
+fn cmd_review(opts: ReviewOpts) -> AppResult<()> {
+    let policy = Policy::load(opts.policy)?;
+    let report = build_review(
+        &policy,
+        ReviewOptions {
+            stale_days: opts.stale_days,
+            waiting_days: opts.waiting_days,
+        },
+    )?;
+
+    let report_with_ids = report.clone();
+    let mut stored = Vec::new();
+    for proposal in &report.proposals {
+        let path = save_proposal(proposal)?;
+        stored.push(json!({"id": proposal.id, "path": path}));
+    }
+
+    if resolve_output(&opts.output) == OutputMode::Json {
+        let output = serde_json::json!({
+            "report": report_with_ids,
+            "storedProposals": stored
+        });
+        println!("{}", serde_json::to_string_pretty(&output)?);
+    } else {
+        output_review_text(&report_with_ids, &stored);
+    }
+
+    Ok(())
+}
+
+fn cmd_tui(opts: TuiOpts) -> AppResult<()> {
+    let policy = Policy::load(opts.policy)?;
+    run_tui(
+        &policy,
+        TuiOptions {
+            include_gh: !opts.no_gh,
+            include_things: !opts.no_things,
+            waiting_days: opts.waiting_days,
+        },
+    )
+}
+
+fn cmd_policy(opts: PolicyOpts) -> AppResult<()> {
+    let path = ensure_policy_file(None)?;
+    if resolve_output(&opts.output) == OutputMode::Json {
+        let mut output = serde_json::json!({"path": path});
+        if opts.show {
+            let contents = std::fs::read_to_string(&path)?;
+            output["contents"] = serde_json::Value::String(contents);
+        }
+        println!("{}", serde_json::to_string_pretty(&output)?);
+    } else {
+        println!("policy: {}", path.display());
+        if opts.show {
+            let contents = std::fs::read_to_string(&path)?;
+            println!("\n{}", contents);
+        }
+    }
+    Ok(())
+}
+
+fn output_json_or_text<T: serde::Serialize>(value: &T, mode: OutputMode) {
+    match mode {
+        OutputMode::Json => {
+            println!("{}", serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".to_string()))
+        }
+        OutputMode::Text => {
+            println!("{}", serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".to_string()))
+        }
+    }
+}
+
+fn output_capture(proposal: &Proposal, path: &std::path::Path, mode: OutputMode) {
+    match mode {
+        OutputMode::Json => {
+            let output = serde_json::json!({
+                "proposal": proposal,
+                "path": path
+            });
+            println!("{}", serde_json::to_string_pretty(&output).unwrap_or_else(|_| "{}".to_string()));
+        }
+        OutputMode::Text => {
+            println!(
+                "proposal: {}\nsummary: {}\npath: {}",
+                proposal.id,
+                proposal.summary,
+                path.display()
+            );
+        }
+    }
+}
+
+fn output_capture_applied(
+    proposal: &Proposal,
+    path: &std::path::Path,
+    applied: &ApplyResult,
+    mode: OutputMode,
+) {
+    match mode {
+        OutputMode::Json => {
+            let output = serde_json::json!({
+                "proposal": proposal,
+                "path": path,
+                "applied": applied
+            });
+            println!("{}", serde_json::to_string_pretty(&output).unwrap_or_else(|_| "{}".to_string()));
+        }
+        OutputMode::Text => {
+            println!(
+                "proposal: {}\nsummary: {}\npath: {}\napplied: {}",
+                proposal.id,
+                proposal.summary,
+                path.display(),
+                serde_json::to_string_pretty(applied).unwrap_or_else(|_| "{}".to_string())
+            );
+        }
+    }
+}
+
+fn output_review_text(report: &loopcloser::types::ReviewReport, stored: &[serde_json::Value]) {
+    println!("Review generated: {}", report.generated_at);
+    println!("Stale tasks: {}", report.stale.len());
+    println!("Waiting tasks: {}", report.waiting.len());
+    println!("Duplicate groups: {}", report.duplicates.len());
+    if !stored.is_empty() {
+        println!("Stored proposals: {}", stored.len());
+    }
+}
+
+fn command_name(command: &Commands) -> &'static str {
+    match command {
+        Commands::Capture(_) => "capture",
+        Commands::Apply(_) => "apply",
+        Commands::Loops(_) => "loops",
+        Commands::Brief(_) => "brief",
+        Commands::Review(_) => "review",
+        Commands::Tui(_) => "tui",
+        Commands::Policy(_) => "policy",
+    }
+}
