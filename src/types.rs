@@ -31,6 +31,15 @@ pub struct Proposal {
     pub warnings: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProposalSummary {
+    pub id: String,
+    pub kind: ProposalKind,
+    pub created_at: String,
+    pub summary: String,
+    pub path: String,
+}
+
 impl Proposal {
     pub fn new(kind: ProposalKind, source_text: Option<String>) -> Self {
         let id = Uuid::new_v4().to_string();
@@ -111,6 +120,13 @@ pub struct LoopReport {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CalendarReport {
+    pub generated_at: String,
+    pub events_checked: usize,
+    pub missing_followups: Vec<LoopItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReviewReport {
     pub generated_at: String,
     pub stale: Vec<serde_json::Value>,
@@ -125,4 +141,11 @@ pub struct ApplyResult {
     pub applied: Vec<serde_json::Value>,
     pub skipped: Vec<serde_json::Value>,
     pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PruneResult {
+    pub dry_run: bool,
+    pub deleted: Vec<ProposalSummary>,
+    pub kept: Vec<ProposalSummary>,
 }

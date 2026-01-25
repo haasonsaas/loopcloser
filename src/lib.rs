@@ -1,7 +1,9 @@
 pub mod apply;
+pub mod calendar;
 pub mod capture;
 pub mod errors;
 pub mod gh;
+pub mod llm;
 pub mod loops;
 pub mod policy;
 pub mod review;

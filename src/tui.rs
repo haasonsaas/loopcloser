@@ -17,6 +17,8 @@ pub struct TuiOptions {
     pub include_gh: bool,
     pub include_things: bool,
     pub waiting_days: i64,
+    pub include_calendar: bool,
+    pub calendar_lookback_days: i64,
 }
 
 pub fn run_tui(policy: &Policy, opts: TuiOptions) -> AppResult<()> {
@@ -33,6 +35,8 @@ pub fn run_tui(policy: &Policy, opts: TuiOptions) -> AppResult<()> {
             include_gh: opts.include_gh,
             include_things: opts.include_things,
             waiting_days: opts.waiting_days,
+            include_calendar: opts.include_calendar,
+            calendar_lookback_days: opts.calendar_lookback_days,
         },
     )?;
 
@@ -83,6 +87,8 @@ pub fn run_tui(policy: &Policy, opts: TuiOptions) -> AppResult<()> {
                                 include_gh: opts.include_gh,
                                 include_things: opts.include_things,
                                 waiting_days: opts.waiting_days,
+                                include_calendar: opts.include_calendar,
+                                calendar_lookback_days: opts.calendar_lookback_days,
                             },
                         )?;
                         last_refresh = Instant::now();
@@ -99,6 +105,8 @@ pub fn run_tui(policy: &Policy, opts: TuiOptions) -> AppResult<()> {
                     include_gh: opts.include_gh,
                     include_things: opts.include_things,
                     waiting_days: opts.waiting_days,
+                    include_calendar: opts.include_calendar,
+                    calendar_lookback_days: opts.calendar_lookback_days,
                 },
             )?;
             last_refresh = Instant::now();

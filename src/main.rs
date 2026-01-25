@@ -2,15 +2,16 @@ use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
 
 use loopcloser::apply::{apply_proposal, ApplyOptions};
+use loopcloser::calendar::build_calendar_report;
 use loopcloser::capture::{capture_text, CaptureOptions};
 use loopcloser::errors::{AppError, AppResult};
 use loopcloser::loops::{build_loops, LoopsOptions};
 use loopcloser::policy::{ensure_policy_file, Policy};
 use loopcloser::review::{build_review, ReviewOptions};
-use loopcloser::storage::{load_proposal, save_proposal};
+use loopcloser::storage::{list_proposal_summaries, load_proposal, prune_proposals, save_proposal};
 use loopcloser::things::{brief, nudge};
 use loopcloser::tui::{run_tui, TuiOptions};
-use loopcloser::types::{ApplyResult, LoopReport, Proposal};
+use loopcloser::types::{ApplyResult, CalendarReport, LoopReport, Proposal, ProposalSummary, PruneResult};
 use loopcloser::util::read_stdin;
 use serde_json::json;
 
@@ -33,6 +34,10 @@ enum Commands {
     Brief(BriefOpts),
     /// Weekly cleanup review
     Review(ReviewOpts),
+    /// Calendar follow-up report
+    Calendar(CalendarOpts),
+    /// Proposal lifecycle commands
+    Proposals(ProposalsOpts),
     /// Minimal TUI
     Tui(TuiOpts),
     /// Show policy path or contents
@@ -69,6 +74,9 @@ struct CaptureOpts {
     /// Disable auto-matching by title
     #[arg(long)]
     no_auto: bool,
+    /// Use external LLM parser (requires LC_LLM_CMD)
+    #[arg(long)]
+    llm: bool,
     /// Override policy file path
     #[arg(long)]
     policy: Option<PathBuf>,
@@ -104,6 +112,12 @@ struct LoopsOpts {
     /// Waiting tag age threshold
     #[arg(long, default_value_t = 7)]
     waiting_days: i64,
+    /// Include calendar follow-up checks
+    #[arg(long)]
+    calendar: bool,
+    /// Calendar lookback window in days
+    #[arg(long, default_value_t = 3)]
+    calendar_lookback_days: i64,
     /// Override policy file path
     #[arg(long)]
     policy: Option<PathBuf>,
@@ -113,6 +127,12 @@ struct LoopsOpts {
 
 #[derive(Args, Clone)]
 struct BriefOpts {
+    /// Include calendar follow-up checks
+    #[arg(long)]
+    calendar: bool,
+    /// Calendar lookback window in days
+    #[arg(long, default_value_t = 3)]
+    calendar_lookback_days: i64,
     /// Override policy file path
     #[arg(long)]
     policy: Option<PathBuf>,
@@ -136,6 +156,66 @@ struct ReviewOpts {
 }
 
 #[derive(Args, Clone)]
+struct CalendarOpts {
+    /// Lookback window in days
+    #[arg(long, default_value_t = 3)]
+    lookback_days: i64,
+    /// Dry-run only (always true; no writes)
+    #[arg(long)]
+    dry_run: bool,
+    #[command(flatten)]
+    output: OutputOpts,
+}
+
+#[derive(Args, Clone)]
+struct ProposalsOpts {
+    #[command(subcommand)]
+    command: ProposalsCommand,
+}
+
+#[derive(Subcommand, Clone)]
+enum ProposalsCommand {
+    /// List stored proposals
+    List(ProposalsListOpts),
+    /// Show a proposal JSON
+    Show(ProposalsShowOpts),
+    /// Prune old proposals
+    Prune(ProposalsPruneOpts),
+}
+
+#[derive(Args, Clone)]
+struct ProposalsListOpts {
+    /// Limit number of proposals
+    #[arg(long)]
+    limit: Option<usize>,
+    #[command(flatten)]
+    output: OutputOpts,
+}
+
+#[derive(Args, Clone)]
+struct ProposalsShowOpts {
+    /// Proposal id
+    proposal_id: String,
+    #[command(flatten)]
+    output: OutputOpts,
+}
+
+#[derive(Args, Clone)]
+struct ProposalsPruneOpts {
+    /// Keep proposals newer than N days
+    #[arg(long, default_value_t = 30)]
+    keep_days: i64,
+    /// Keep newest N proposals regardless of age
+    #[arg(long, default_value_t = 50)]
+    keep_last: usize,
+    /// Preview without deleting
+    #[arg(long)]
+    dry_run: bool,
+    #[command(flatten)]
+    output: OutputOpts,
+}
+
+#[derive(Args, Clone)]
 struct TuiOpts {
     /// Disable GitHub loops
     #[arg(long)]
@@ -146,6 +226,12 @@ struct TuiOpts {
     /// Waiting tag age threshold
     #[arg(long, default_value_t = 7)]
     waiting_days: i64,
+    /// Include calendar follow-up checks
+    #[arg(long)]
+    calendar: bool,
+    /// Calendar lookback window in days
+    #[arg(long, default_value_t = 3)]
+    calendar_lookback_days: i64,
     /// Override policy file path
     #[arg(long)]
     policy: Option<PathBuf>,
@@ -178,6 +264,8 @@ fn main() {
         Commands::Loops(opts) => cmd_loops(opts),
         Commands::Brief(opts) => cmd_brief(opts),
         Commands::Review(opts) => cmd_review(opts),
+        Commands::Calendar(opts) => cmd_calendar(opts),
+        Commands::Proposals(opts) => cmd_proposals(opts),
         Commands::Tui(opts) => cmd_tui(opts),
         Commands::Policy(opts) => cmd_policy(opts),
     };
@@ -220,6 +308,7 @@ fn cmd_capture(opts: CaptureOpts) -> AppResult<()> {
             allow_create: opts.create,
             auto_match: !opts.no_auto,
             targets: opts.target,
+            use_llm: opts.llm,
         },
     )?;
 
@@ -265,6 +354,8 @@ fn cmd_loops(opts: LoopsOpts) -> AppResult<()> {
             include_gh: !opts.no_gh,
             include_things: !opts.no_things,
             waiting_days: opts.waiting_days,
+            include_calendar: opts.calendar,
+            calendar_lookback_days: opts.calendar_lookback_days,
         },
     )?;
     if resolve_output(&opts.output) == OutputMode::Text {
@@ -285,6 +376,8 @@ fn cmd_brief(opts: BriefOpts) -> AppResult<()> {
             include_gh: true,
             include_things: true,
             waiting_days: 7,
+            include_calendar: opts.calendar,
+            calendar_lookback_days: opts.calendar_lookback_days,
         },
     )?;
 
@@ -331,6 +424,60 @@ fn cmd_review(opts: ReviewOpts) -> AppResult<()> {
     Ok(())
 }
 
+fn cmd_calendar(opts: CalendarOpts) -> AppResult<()> {
+    let report = build_calendar_report(opts.lookback_days)?;
+    if resolve_output(&opts.output) == OutputMode::Text {
+        output_calendar_text(&report, opts.dry_run);
+    } else {
+        let output = serde_json::json!({
+            "dryRun": opts.dry_run,
+            "report": report
+        });
+        output_json_or_text(&output, resolve_output(&opts.output));
+    }
+    Ok(())
+}
+
+fn cmd_proposals(opts: ProposalsOpts) -> AppResult<()> {
+    match opts.command {
+        ProposalsCommand::List(list_opts) => cmd_proposals_list(list_opts),
+        ProposalsCommand::Show(show_opts) => cmd_proposals_show(show_opts),
+        ProposalsCommand::Prune(prune_opts) => cmd_proposals_prune(prune_opts),
+    }
+}
+
+fn cmd_proposals_list(opts: ProposalsListOpts) -> AppResult<()> {
+    let mut summaries = list_proposal_summaries()?;
+    summaries.sort_by_key(|s| s.created_at.clone());
+    summaries.reverse();
+    if let Some(limit) = opts.limit {
+        summaries.truncate(limit);
+    }
+
+    if resolve_output(&opts.output) == OutputMode::Text {
+        output_proposals_list_text(&summaries);
+    } else {
+        output_json_or_text(&summaries, resolve_output(&opts.output));
+    }
+    Ok(())
+}
+
+fn cmd_proposals_show(opts: ProposalsShowOpts) -> AppResult<()> {
+    let proposal = load_proposal(&opts.proposal_id)?;
+    output_json_or_text(&proposal, resolve_output(&opts.output));
+    Ok(())
+}
+
+fn cmd_proposals_prune(opts: ProposalsPruneOpts) -> AppResult<()> {
+    let result = prune_proposals(Some(opts.keep_days), Some(opts.keep_last), opts.dry_run)?;
+    if resolve_output(&opts.output) == OutputMode::Text {
+        output_proposals_prune_text(&result);
+    } else {
+        output_json_or_text(&result, resolve_output(&opts.output));
+    }
+    Ok(())
+}
+
 fn cmd_tui(opts: TuiOpts) -> AppResult<()> {
     let policy = Policy::load(opts.policy)?;
     run_tui(
@@ -339,6 +486,8 @@ fn cmd_tui(opts: TuiOpts) -> AppResult<()> {
             include_gh: !opts.no_gh,
             include_things: !opts.no_things,
             waiting_days: opts.waiting_days,
+            include_calendar: opts.calendar,
+            calendar_lookback_days: opts.calendar_lookback_days,
         },
     )
 }
@@ -446,6 +595,45 @@ fn output_review_text(report: &loopcloser::types::ReviewReport, stored: &[serde_
     }
 }
 
+fn output_calendar_text(report: &CalendarReport, dry_run: bool) {
+    println!(
+        "Calendar check (dry_run={}): {} events, {} missing follow-ups",
+        dry_run,
+        report.events_checked,
+        report.missing_followups.len()
+    );
+    for item in &report.missing_followups {
+        let url_suffix = item
+            .url
+            .as_ref()
+            .map(|url| format!(" ({})", url))
+            .unwrap_or_default();
+        println!("- {}{}", item.title, url_suffix);
+    }
+}
+
+fn output_proposals_list_text(items: &[ProposalSummary]) {
+    println!("Proposals: {}", items.len());
+    for item in items {
+        println!(
+            "- {} [{}] {} {}",
+            item.id,
+            item.kind.as_str(),
+            item.created_at,
+            item.summary
+        );
+    }
+}
+
+fn output_proposals_prune_text(result: &PruneResult) {
+    println!(
+        "Prune proposals: dry_run={} deleted={} kept={}",
+        result.dry_run,
+        result.deleted.len(),
+        result.kept.len()
+    );
+}
+
 fn output_loops_text(report: &LoopReport) {
     println!("Loops generated: {}", report.generated_at);
     println!("Total items: {}", report.items.len());
@@ -508,6 +696,8 @@ fn command_name(command: &Commands) -> &'static str {
         Commands::Loops(_) => "loops",
         Commands::Brief(_) => "brief",
         Commands::Review(_) => "review",
+        Commands::Calendar(_) => "calendar",
+        Commands::Proposals(_) => "proposals",
         Commands::Tui(_) => "tui",
         Commands::Policy(_) => "policy",
     }

@@ -1,3 +1,4 @@
+use crate::calendar::build_calendar_report;
 use crate::errors::AppResult;
 use crate::gh::{list_assigned_issues, list_review_requests};
 use crate::policy::Policy;
@@ -12,6 +13,8 @@ pub struct LoopsOptions {
     pub include_gh: bool,
     pub include_things: bool,
     pub waiting_days: i64,
+    pub include_calendar: bool,
+    pub calendar_lookback_days: i64,
 }
 
 pub fn build_loops(_policy: &Policy, opts: LoopsOptions) -> AppResult<LoopReport> {
@@ -56,6 +59,17 @@ pub fn build_loops(_policy: &Policy, opts: LoopsOptions) -> AppResult<LoopReport
         let waiting_items = waiting_tasks(opts.waiting_days)?;
         counts.insert("things_waiting".to_string(), json!(waiting_items.len()));
         for item in waiting_items {
+            items.push(item);
+        }
+    }
+
+    if opts.include_calendar {
+        let report = build_calendar_report(opts.calendar_lookback_days)?;
+        counts.insert(
+            "calendar_missing_followups".to_string(),
+            json!(report.missing_followups.len()),
+        );
+        for item in report.missing_followups {
             items.push(item);
         }
     }

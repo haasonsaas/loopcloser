@@ -1,8 +1,9 @@
 use crate::errors::{AppError, AppResult};
-use crate::types::Proposal;
+use crate::types::{PruneResult, Proposal, ProposalSummary};
 use directories::ProjectDirs;
 use std::fs;
 use std::path::{Path, PathBuf};
+use chrono::{DateTime, Local};
 
 fn project_dirs() -> AppResult<ProjectDirs> {
     ProjectDirs::from("dev", "haasonsaas", "loopcloser")
@@ -59,6 +60,75 @@ pub fn list_proposals() -> AppResult<Vec<PathBuf>> {
         }
     }
     Ok(entries)
+}
+
+pub fn list_proposal_summaries() -> AppResult<Vec<ProposalSummary>> {
+    let mut summaries = Vec::new();
+    for path in list_proposals()? {
+        let raw = fs::read_to_string(&path)?;
+        let proposal: Proposal = serde_json::from_str(&raw)?;
+        summaries.push(ProposalSummary {
+            id: proposal.id.clone(),
+            kind: proposal.kind.clone(),
+            created_at: proposal.created_at.clone(),
+            summary: proposal.summary.clone(),
+            path: path.to_string_lossy().to_string(),
+        });
+    }
+    Ok(summaries)
+}
+
+pub fn delete_proposal(id: &str) -> AppResult<()> {
+    let path = proposal_path(id)?;
+    if path.exists() {
+        fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+pub fn prune_proposals(keep_days: Option<i64>, keep_last: Option<usize>, dry_run: bool) -> AppResult<PruneResult> {
+    let mut summaries = list_proposal_summaries()?;
+    summaries.sort_by_key(|s| s.created_at.clone());
+    summaries.reverse();
+
+    let now: DateTime<Local> = Local::now();
+    let mut kept = Vec::new();
+    let mut deleted = Vec::new();
+
+    for (idx, summary) in summaries.into_iter().enumerate() {
+        let mut keep = false;
+
+        if let Some(keep_last) = keep_last {
+            if idx < keep_last {
+                keep = true;
+            }
+        }
+
+        if let Some(days) = keep_days {
+            if let Ok(created) = DateTime::parse_from_rfc3339(&summary.created_at) {
+                let age_days = now.signed_duration_since(created.with_timezone(&Local)).num_days();
+                if age_days <= days {
+                    keep = true;
+                }
+            } else {
+                keep = true;
+            }
+        }
+
+        if keep {
+            kept.push(summary);
+        } else {
+            if !dry_run {
+                let path = PathBuf::from(summary.path.clone());
+                if path.exists() {
+                    fs::remove_file(path)?;
+                }
+            }
+            deleted.push(summary);
+        }
+    }
+
+    Ok(PruneResult { dry_run, deleted, kept })
 }
 
 pub fn ensure_data_dir() -> AppResult<PathBuf> {

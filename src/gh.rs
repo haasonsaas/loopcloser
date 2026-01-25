@@ -1,6 +1,11 @@
 use crate::errors::{AppError, AppResult};
+use crate::storage::data_dir;
 use serde::Deserialize;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::path::PathBuf;
 use std::process::Command;
+use std::time::{Duration, SystemTime};
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct GhRepo {
@@ -49,6 +54,10 @@ pub fn ensure_gh() -> AppResult<()> {
 
 pub fn list_review_requests() -> AppResult<Vec<GhPull>> {
     ensure_gh()?;
+    if let Some(cached) = read_cache("review_requests")? {
+        let pulls: Vec<GhPull> = serde_json::from_str(&cached)?;
+        return Ok(pulls);
+    }
     let output = Command::new("gh")
         .args([
             "pr",
@@ -76,11 +85,16 @@ pub fn list_review_requests() -> AppResult<Vec<GhPull>> {
     }
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let pulls: Vec<GhPull> = serde_json::from_str(&stdout)?;
+    write_cache("review_requests", &stdout)?;
     Ok(pulls)
 }
 
 pub fn list_assigned_issues() -> AppResult<Vec<GhIssue>> {
     ensure_gh()?;
+    if let Some(cached) = read_cache("assigned_issues")? {
+        let issues: Vec<GhIssue> = serde_json::from_str(&cached)?;
+        return Ok(issues);
+    }
     let output = Command::new("gh")
         .args([
             "issue",
@@ -108,6 +122,7 @@ pub fn list_assigned_issues() -> AppResult<Vec<GhIssue>> {
     }
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let issues: Vec<GhIssue> = serde_json::from_str(&stdout)?;
+    write_cache("assigned_issues", &stdout)?;
     Ok(issues)
 }
 
@@ -116,6 +131,11 @@ pub fn pr_state_for_url(url: &str) -> AppResult<Option<String>> {
         return Ok(None);
     }
     ensure_gh()?;
+    let key = format!("pr_state_{}", hash_key(url));
+    if let Some(cached) = read_cache(&key)? {
+        let value: serde_json::Value = serde_json::from_str(&cached)?;
+        return Ok(extract_pr_state(&value));
+    }
     let output = Command::new("gh")
         .args(["pr", "view", url, "--json", "state,isDraft,merged"])
         .output();
@@ -133,7 +153,12 @@ pub fn pr_state_for_url(url: &str) -> AppResult<Option<String>> {
         return Err(AppError::external("gh_error", &stderr));
     }
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    write_cache(&key, &stdout)?;
     let value: serde_json::Value = serde_json::from_str(&stdout)?;
+    Ok(extract_pr_state(&value))
+}
+
+fn extract_pr_state(value: &serde_json::Value) -> Option<String> {
     let state = value
         .get("state")
         .and_then(|v| v.as_str())
@@ -146,5 +171,65 @@ pub fn pr_state_for_url(url: &str) -> AppResult<Option<String>> {
     } else if is_draft {
         label = format!("{} (draft)", label);
     }
-    Ok(Some(label))
+    Some(label)
+}
+
+fn cache_enabled() -> bool {
+    match std::env::var("LC_GH_NO_CACHE") {
+        Ok(value) if value == "1" || value.to_lowercase() == "true" => false,
+        _ => true,
+    }
+}
+
+fn cache_ttl() -> Duration {
+    let seconds = std::env::var("LC_GH_CACHE_TTL_SECONDS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(300);
+    Duration::from_secs(seconds)
+}
+
+fn cache_dir() -> AppResult<PathBuf> {
+    Ok(data_dir()?.join("gh-cache"))
+}
+
+fn cache_path(key: &str) -> AppResult<PathBuf> {
+    Ok(cache_dir()?.join(format!("{key}.json")))
+}
+
+fn read_cache(key: &str) -> AppResult<Option<String>> {
+    if !cache_enabled() {
+        return Ok(None);
+    }
+    let path = cache_path(key)?;
+    if !path.exists() {
+        return Ok(None);
+    }
+    let metadata = std::fs::metadata(&path)?;
+    if let Ok(modified) = metadata.modified() {
+        if let Ok(elapsed) = SystemTime::now().duration_since(modified) {
+            if elapsed > cache_ttl() {
+                return Ok(None);
+            }
+        }
+    }
+    let cached = std::fs::read_to_string(&path)?;
+    Ok(Some(cached))
+}
+
+fn write_cache(key: &str, value: &str) -> AppResult<()> {
+    if !cache_enabled() {
+        return Ok(());
+    }
+    let dir = cache_dir()?;
+    std::fs::create_dir_all(&dir)?;
+    let path = cache_path(key)?;
+    std::fs::write(path, value)?;
+    Ok(())
+}
+
+fn hash_key(input: &str) -> String {
+    let mut hasher = DefaultHasher::new();
+    input.hash(&mut hasher);
+    format!("{:x}", hasher.finish())
 }

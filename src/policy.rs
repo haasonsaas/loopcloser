@@ -1,6 +1,7 @@
 use crate::errors::{AppError, AppResult};
 use directories::ProjectDirs;
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -8,47 +9,136 @@ use std::path::{Path, PathBuf};
 pub struct Policy {
     pub allow_create: bool,
     pub allow_deadline: bool,
-    pub auto_tag_waiting: bool,
     pub mirror_pr_status: bool,
     pub stale_days: i64,
     pub waiting_days: i64,
+    pub rules: Vec<PolicyRule>,
     pub path: PathBuf,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyFile {
+    pub allow_create: Option<bool>,
+    pub allow_deadline: Option<bool>,
+    pub mirror_pr_status: Option<bool>,
+    pub stale_days: Option<i64>,
+    pub waiting_days: Option<i64>,
+    pub rules: Option<Vec<PolicyRule>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyRule {
+    pub name: Option<String>,
+    pub if_text_contains: Option<String>,
+    pub if_title_contains: Option<String>,
+    pub add_tags: Option<Vec<String>>,
+}
+
+const DEFAULT_POLICY_YAML: &str = "allow_create: false\nallow_deadline: false\nmirror_pr_status: false\nstale_days: 14\nwaiting_days: 7\nrules:\n  - name: waiting-tag\n    if_text_contains: \"waiting on\"\n    add_tags: [\"waiting\"]\n";
 
 const DEFAULT_RULES: &str = "Never create tasks unless explicitly asked\nNever touch deadlines unless asked\nTag waiting if title contains 'waiting on'\nIf a task has a URL to GitHub PR, mirror status in notes\nIf task is older than 14 days and not pinned, propose defer/someday\n";
 
 impl Policy {
     pub fn load(path_override: Option<PathBuf>) -> AppResult<Self> {
-        let path = if let Some(path) = path_override {
-            path
-        } else {
-            default_policy_path()?
-        };
+        let path = resolve_policy_path(path_override)?;
         if !path.exists() {
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent)?;
             }
-            fs::write(&path, DEFAULT_RULES)?;
+            let contents = if is_yaml(&path) {
+                DEFAULT_POLICY_YAML
+            } else {
+                DEFAULT_RULES
+            };
+            fs::write(&path, contents)?;
         }
+
         let raw = fs::read_to_string(&path)?;
-        Ok(parse_policy(&raw, path))
+        if is_yaml(&path) {
+            parse_yaml_policy(&raw, path)
+        } else {
+            Ok(parse_legacy_policy(&raw, path))
+        }
+    }
+
+    pub fn apply_capture_rules(&self, text: &str, title: Option<&str>, tags: &mut Vec<String>) {
+        let text_lower = text.to_lowercase();
+        let title_lower = title.unwrap_or("").to_lowercase();
+        for rule in &self.rules {
+            let mut matched = false;
+            if let Some(needle) = &rule.if_text_contains {
+                if text_lower.contains(&needle.to_lowercase()) {
+                    matched = true;
+                }
+            }
+            if let Some(needle) = &rule.if_title_contains {
+                if title_lower.contains(&needle.to_lowercase()) {
+                    matched = true;
+                }
+            }
+            if matched {
+                if let Some(add) = &rule.add_tags {
+                    tags.extend(add.clone());
+                }
+            }
+        }
     }
 }
 
-fn default_policy_path() -> AppResult<PathBuf> {
+fn resolve_policy_path(path_override: Option<PathBuf>) -> AppResult<PathBuf> {
+    if let Some(path) = path_override {
+        return Ok(path);
+    }
     let dirs = ProjectDirs::from("dev", "haasonsaas", "loopcloser")
         .ok_or_else(|| AppError::validation("path_error", "Could not resolve config directory."))?;
-    Ok(dirs.config_dir().join("policy.rules"))
+    let config = dirs.config_dir();
+    let yaml = config.join("policy.yaml");
+    let legacy = config.join("policy.rules");
+
+    if yaml.exists() {
+        Ok(yaml)
+    } else if legacy.exists() {
+        Ok(legacy)
+    } else {
+        Ok(yaml)
+    }
 }
 
-fn parse_policy(contents: &str, path: PathBuf) -> Policy {
+fn parse_yaml_policy(contents: &str, path: PathBuf) -> AppResult<Policy> {
+    let file: PolicyFile = serde_yaml::from_str(contents)
+        .map_err(|err| AppError::validation("policy_parse", &format!("YAML policy error: {err}")))?;
+
+    let mut rules = file.rules.unwrap_or_default();
+    if rules.is_empty() {
+        rules.push(PolicyRule {
+            name: Some("waiting-tag".to_string()),
+            if_text_contains: Some("waiting on".to_string()),
+            if_title_contains: None,
+            add_tags: Some(vec!["waiting".to_string()]),
+        });
+    }
+
+    Ok(Policy {
+        allow_create: file.allow_create.unwrap_or(false),
+        allow_deadline: file.allow_deadline.unwrap_or(false),
+        mirror_pr_status: file.mirror_pr_status.unwrap_or(false),
+        stale_days: file.stale_days.unwrap_or(14),
+        waiting_days: file.waiting_days.unwrap_or(7),
+        rules,
+        path,
+    })
+}
+
+fn parse_legacy_policy(contents: &str, path: PathBuf) -> Policy {
     let mut policy = Policy {
         allow_create: false,
         allow_deadline: false,
-        auto_tag_waiting: false,
         mirror_pr_status: false,
         stale_days: 14,
         waiting_days: 7,
+        rules: Vec::new(),
         path,
     };
 
@@ -67,7 +157,12 @@ fn parse_policy(contents: &str, path: PathBuf) -> Policy {
             policy.allow_deadline = false;
         }
         if lower.contains("tag waiting") {
-            policy.auto_tag_waiting = true;
+            policy.rules.push(PolicyRule {
+                name: Some("waiting-tag".to_string()),
+                if_text_contains: Some("waiting on".to_string()),
+                if_title_contains: None,
+                add_tags: Some(vec!["waiting".to_string()]),
+            });
         }
         if lower.contains("mirror status") && lower.contains("github") {
             policy.mirror_pr_status = true;
@@ -88,11 +183,27 @@ fn parse_policy(contents: &str, path: PathBuf) -> Policy {
         }
     }
 
+    if policy.rules.is_empty() {
+        policy.rules.push(PolicyRule {
+            name: Some("waiting-tag".to_string()),
+            if_text_contains: Some("waiting on".to_string()),
+            if_title_contains: None,
+            add_tags: Some(vec!["waiting".to_string()]),
+        });
+    }
+
     policy
 }
 
+fn is_yaml(path: &Path) -> bool {
+    match path.extension().and_then(|s| s.to_str()) {
+        Some("yaml") | Some("yml") => true,
+        _ => false,
+    }
+}
+
 pub fn policy_path() -> AppResult<PathBuf> {
-    default_policy_path()
+    resolve_policy_path(None)
 }
 
 pub fn ensure_policy_file(path: Option<PathBuf>) -> AppResult<PathBuf> {
@@ -111,13 +222,35 @@ mod tests {
 
     #[test]
     fn loads_default_policy_when_missing() {
-        let tmp = std::env::temp_dir().join(format!("loopcloser-policy-{}.rules", uuid::Uuid::new_v4()));
+        let tmp = std::env::temp_dir().join(format!("loopcloser-policy-{}.yaml", uuid::Uuid::new_v4()));
         if tmp.exists() {
             fs::remove_file(&tmp).ok();
         }
         let policy = Policy::load(Some(tmp.clone())).expect("policy load");
-        assert!(policy.auto_tag_waiting);
+        assert!(!policy.rules.is_empty());
         assert!(policy.stale_days >= 14);
         assert!(tmp.exists());
+    }
+
+    #[test]
+    fn applies_rules() {
+        let rule = PolicyRule {
+            name: Some("waiting".to_string()),
+            if_text_contains: Some("waiting on".to_string()),
+            if_title_contains: None,
+            add_tags: Some(vec!["waiting".to_string()]),
+        };
+        let policy = Policy {
+            allow_create: false,
+            allow_deadline: false,
+            mirror_pr_status: false,
+            stale_days: 14,
+            waiting_days: 7,
+            rules: vec![rule],
+            path: PathBuf::from("/tmp/policy.yaml"),
+        };
+        let mut tags = Vec::new();
+        policy.apply_capture_rules("Still waiting on legal", Some("Follow up"), &mut tags);
+        assert_eq!(tags, vec!["waiting".to_string()]);
     }
 }

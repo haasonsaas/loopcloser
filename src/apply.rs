@@ -183,10 +183,10 @@ mod tests {
         let policy = Policy {
             allow_create: false,
             allow_deadline: false,
-            auto_tag_waiting: false,
             mirror_pr_status: false,
             stale_days: 14,
             waiting_days: 7,
+            rules: vec![],
             path: std::path::PathBuf::new(),
         };
         let edit = TaskEdit {
