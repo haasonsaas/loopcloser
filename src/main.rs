@@ -1,6 +1,8 @@
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use chrono::{DateTime, FixedOffset};
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::Instant;
 
 use loopcloser::apply::{apply_proposal, ApplyOptions};
 use loopcloser::llm::provider_hint;
@@ -8,12 +10,21 @@ use loopcloser::calendar::build_calendar_report;
 use loopcloser::capture::{capture_text, CaptureOptions};
 use loopcloser::errors::{AppError, AppResult};
 use loopcloser::loops::{build_loops, LoopsOptions};
+use loopcloser::gh::set_cache_override;
 use loopcloser::policy::{ensure_policy_file, policy_path, Policy};
 use loopcloser::review::{build_review, ReviewOptions};
-use loopcloser::storage::{data_dir, list_proposal_summaries, load_proposal, prune_proposals, save_proposal};
+use loopcloser::storage::{
+    data_dir,
+    list_proposal_summaries,
+    load_idempotency,
+    load_proposal,
+    prune_proposals,
+    save_proposal,
+    store_idempotency,
+};
 use loopcloser::things::{brief, nudge};
 use loopcloser::tui::{run_tui, TuiOptions};
-use loopcloser::types::{ApplyResult, CalendarReport, LoopReport, Proposal, ProposalSummary, PruneResult};
+use loopcloser::types::{ApplyResult, CalendarReport, LoopItem, LoopReport, Proposal, ProposalSummary, PruneResult};
 use loopcloser::util::read_stdin;
 use serde_json::json;
 
@@ -42,6 +53,8 @@ enum Commands {
     Proposals(ProposalsOpts),
     /// Agent-friendly metadata and capabilities
     AgentHelp(AgentHelpOpts),
+    /// Show resolved configuration
+    Config(ConfigOpts),
     /// System diagnostics
     Doctor(DoctorOpts),
     /// Minimal TUI
@@ -52,9 +65,12 @@ enum Commands {
 
 #[derive(Args, Clone)]
 struct OutputOpts {
-    /// Output format (json|text)
+    /// Output format (json|text|tsv|jsonl)
     #[arg(long, value_enum)]
     format: Option<OutputFormat>,
+    /// Optional trace id to echo in outputs
+    #[arg(long)]
+    trace_id: Option<String>,
     /// Force JSON output
     #[arg(long)]
     json: bool,
@@ -68,6 +84,7 @@ enum OutputFormat {
     Json,
     Text,
     Tsv,
+    Jsonl,
 }
 
 #[derive(Args, Clone)]
@@ -84,6 +101,9 @@ struct CaptureOpts {
     /// Apply safe edits immediately
     #[arg(long)]
     apply: bool,
+    /// Idempotency key for capture/apply (optional)
+    #[arg(long)]
+    idempotency_key: Option<String>,
     /// Target task id(s)
     #[arg(long, value_name = "ID")]
     target: Vec<String>,
@@ -111,6 +131,9 @@ struct ApplyOpts {
     /// Preview changes without writing
     #[arg(long)]
     dry_run: bool,
+    /// Idempotency key for safe retries
+    #[arg(long)]
+    idempotency_key: Option<String>,
     /// Continue when one proposal fails
     #[arg(long)]
     continue_on_error: bool,
@@ -138,6 +161,21 @@ struct LoopsOpts {
     /// Calendar lookback window in days
     #[arg(long, default_value_t = 3)]
     calendar_lookback_days: i64,
+    /// Limit number of loop items
+    #[arg(long)]
+    limit: Option<usize>,
+    /// Pagination cursor (offset)
+    #[arg(long)]
+    cursor: Option<String>,
+    /// Only include items updated since RFC3339 timestamp
+    #[arg(long)]
+    since: Option<String>,
+    /// Disable GitHub cache for this run
+    #[arg(long)]
+    no_cache: bool,
+    /// Override GitHub cache TTL seconds for this run
+    #[arg(long)]
+    cache_ttl: Option<u64>,
     /// Override policy file path
     #[arg(long)]
     policy: Option<PathBuf>,
@@ -153,6 +191,12 @@ struct BriefOpts {
     /// Calendar lookback window in days
     #[arg(long, default_value_t = 3)]
     calendar_lookback_days: i64,
+    /// Disable GitHub cache for this run
+    #[arg(long)]
+    no_cache: bool,
+    /// Override GitHub cache TTL seconds for this run
+    #[arg(long)]
+    cache_ttl: Option<u64>,
     /// Override policy file path
     #[arg(long)]
     policy: Option<PathBuf>,
@@ -208,6 +252,12 @@ struct ProposalsListOpts {
     /// Limit number of proposals
     #[arg(long)]
     limit: Option<usize>,
+    /// Pagination cursor (offset)
+    #[arg(long)]
+    cursor: Option<String>,
+    /// Only include proposals created since RFC3339 timestamp
+    #[arg(long)]
+    since: Option<String>,
     #[command(flatten)]
     output: OutputOpts,
 }
@@ -285,6 +335,12 @@ struct AgentHelpOpts {
 }
 
 #[derive(Args, Clone)]
+struct ConfigOpts {
+    #[command(flatten)]
+    output: OutputOpts,
+}
+
+#[derive(Args, Clone)]
 struct DoctorOpts {
     #[command(flatten)]
     output: OutputOpts,
@@ -295,28 +351,87 @@ enum OutputMode {
     Json,
     Text,
     Tsv,
+    Jsonl,
+}
+
+const API_VERSION: &str = "2026-01-25";
+const SCHEMA_VERSION: &str = "2026-01-25";
+
+struct OutputMeta<'a> {
+    command: &'static str,
+    dry_run: bool,
+    warnings: &'a [String],
+    trace_id: Option<String>,
+    idempotency_key: Option<String>,
+    page: Option<PageInfo>,
+    started: Instant,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PageInfo {
+    total: usize,
+    limit: usize,
+    cursor: Option<String>,
+    next_cursor: Option<String>,
+    has_more: bool,
 }
 
 fn main() {
     let cli = Cli::parse();
     let cmd_name = command_name(&cli.command);
+    let started = Instant::now();
+    let trace_id = trace_id_from_command(&cli.command);
+    let idempotency_key = idempotency_from_command(&cli.command);
+    let output_mode = output_mode_from_command(&cli.command);
+    let dry_run = dry_run_from_command(&cli.command);
+
+    log_event(
+        "info",
+        "start",
+        cmd_name,
+        trace_id.as_deref(),
+        json!({ "dryRun": dry_run }),
+    );
+
     let result = match cli.command {
-        Commands::Capture(opts) => cmd_capture(opts),
-        Commands::Apply(opts) => cmd_apply(opts),
-        Commands::Loops(opts) => cmd_loops(opts),
-        Commands::Brief(opts) => cmd_brief(opts),
-        Commands::Review(opts) => cmd_review(opts),
-        Commands::Calendar(opts) => cmd_calendar(opts),
-        Commands::Proposals(opts) => cmd_proposals(opts),
-        Commands::AgentHelp(opts) => cmd_agent_help(opts),
-        Commands::Doctor(opts) => cmd_doctor(opts),
+        Commands::Capture(opts) => cmd_capture(opts, started),
+        Commands::Apply(opts) => cmd_apply(opts, started),
+        Commands::Loops(opts) => cmd_loops(opts, started),
+        Commands::Brief(opts) => cmd_brief(opts, started),
+        Commands::Review(opts) => cmd_review(opts, started),
+        Commands::Calendar(opts) => cmd_calendar(opts, started),
+        Commands::Proposals(opts) => cmd_proposals(opts, started),
+        Commands::AgentHelp(opts) => cmd_agent_help(opts, started),
+        Commands::Config(opts) => cmd_config(opts, started),
+        Commands::Doctor(opts) => cmd_doctor(opts, started),
         Commands::Tui(opts) => cmd_tui(opts),
-        Commands::Policy(opts) => cmd_policy(opts),
+        Commands::Policy(opts) => cmd_policy(opts, started),
     };
 
     if let Err(err) = result {
-        let output = err.to_output(cmd_name);
-        println!("{}", serde_json::to_string_pretty(&output).unwrap_or_else(|_| "{}".to_string()));
+        let output = err.to_output(loopcloser::errors::ErrorMeta {
+            command: cmd_name,
+            api_version: API_VERSION,
+            schema_version: SCHEMA_VERSION,
+            trace_id: trace_id.clone(),
+            idempotency_key: idempotency_key.clone(),
+            dry_run,
+            started,
+        });
+        emit_error_output(&output, output_mode);
+        log_event(
+            "error",
+            "error",
+            cmd_name,
+            trace_id.as_deref(),
+            json!({
+                "errorCode": output.error.error_code,
+                "errorType": output.error.error_type,
+                "exitCode": output.error.exit_code,
+                "durationMs": output.duration_ms
+            }),
+        );
         std::process::exit(err.exit_code());
     }
 }
@@ -327,6 +442,7 @@ fn resolve_output(opts: &OutputOpts) -> OutputMode {
             OutputFormat::Json => OutputMode::Json,
             OutputFormat::Text => OutputMode::Text,
             OutputFormat::Tsv => OutputMode::Tsv,
+            OutputFormat::Jsonl => OutputMode::Jsonl,
         };
     }
     if opts.text {
@@ -338,7 +454,53 @@ fn resolve_output(opts: &OutputOpts) -> OutputMode {
     }
 }
 
-fn cmd_capture(opts: CaptureOpts) -> AppResult<()> {
+fn build_meta<'a>(
+    command: &'static str,
+    dry_run: bool,
+    opts: &OutputOpts,
+    warnings: &'a [String],
+    idempotency_key: Option<String>,
+    page: Option<PageInfo>,
+    started: Instant,
+) -> OutputMeta<'a> {
+    OutputMeta {
+        command,
+        dry_run,
+        warnings,
+        trace_id: opts.trace_id.clone(),
+        idempotency_key,
+        page,
+        started,
+    }
+}
+
+fn cmd_capture(opts: CaptureOpts, started: Instant) -> AppResult<()> {
+    let mode = resolve_output(&opts.output);
+    let idempotency_key = opts.idempotency_key.clone();
+    if let Some(key) = idempotency_key.as_deref() {
+        if let Some(stored) = load_idempotency(key)? {
+            let warnings = warnings_from_value(&stored);
+            let result = stored.get("result").cloned().unwrap_or_else(|| json!({}));
+            let meta = build_meta(
+                "capture",
+                false,
+                &opts.output,
+                &warnings,
+                Some(key.to_string()),
+                None,
+                started,
+            );
+            match mode {
+                OutputMode::Json | OutputMode::Jsonl => output_json_or_text(&meta, &result, mode),
+                OutputMode::Text | OutputMode::Tsv => {
+                    output_capture_from_value(&result, mode);
+                    log_end(&meta);
+                }
+            }
+            return Ok(());
+        }
+    }
+
     let policy = Policy::load(opts.policy)?;
     let input = if opts.stdin || opts.input.is_none() {
         read_stdin().map_err(|err| AppError::Other(err.into()))?
@@ -364,6 +526,7 @@ fn cmd_capture(opts: CaptureOpts) -> AppResult<()> {
     )?;
 
     let saved = save_proposal(&proposal)?;
+    let warnings = proposal.warnings.clone();
 
     if opts.apply {
         let applied = apply_proposal(
@@ -374,17 +537,99 @@ fn cmd_capture(opts: CaptureOpts) -> AppResult<()> {
             },
             &policy,
         )?;
-        output_capture_applied(&proposal, &saved, &applied, resolve_output(&opts.output));
+        let result = json!({
+            "proposal": &proposal,
+            "path": &saved,
+            "applied": &applied
+        });
+        let meta = build_meta(
+            "capture",
+            false,
+            &opts.output,
+            &warnings,
+            idempotency_key.clone(),
+            None,
+            started,
+        );
+        match mode {
+            OutputMode::Json | OutputMode::Jsonl => output_json_or_text(&meta, &result, mode),
+            OutputMode::Text | OutputMode::Tsv => {
+                output_capture_applied(&meta, &proposal, &saved, &applied, mode);
+                log_end(&meta);
+            }
+        }
+        if let Some(key) = idempotency_key {
+            let store = json!({
+                "result": result,
+                "warnings": warnings,
+                "storedAt": loopcloser::util::now_rfc3339()
+            });
+            store_idempotency(&key, &store)?;
+        }
     } else {
-        output_capture(&proposal, &saved, resolve_output(&opts.output));
+        let result = json!({
+            "proposal": &proposal,
+            "path": &saved
+        });
+        let meta = build_meta(
+            "capture",
+            false,
+            &opts.output,
+            &warnings,
+            idempotency_key.clone(),
+            None,
+            started,
+        );
+        match mode {
+            OutputMode::Json | OutputMode::Jsonl => output_json_or_text(&meta, &result, mode),
+            OutputMode::Text | OutputMode::Tsv => {
+                output_capture(&meta, &proposal, &saved, mode);
+                log_end(&meta);
+            }
+        }
+        if let Some(key) = idempotency_key {
+            let store = json!({
+                "result": result,
+                "warnings": warnings,
+                "storedAt": loopcloser::util::now_rfc3339()
+            });
+            store_idempotency(&key, &store)?;
+        }
     }
 
     Ok(())
 }
 
-fn cmd_apply(opts: ApplyOpts) -> AppResult<()> {
+fn cmd_apply(opts: ApplyOpts, started: Instant) -> AppResult<()> {
+    let mode = resolve_output(&opts.output);
+    let idempotency_key = opts.idempotency_key.clone();
+    if let Some(key) = idempotency_key.as_deref() {
+        if let Some(stored) = load_idempotency(key)? {
+            let warnings = warnings_from_value(&stored);
+            let result = stored.get("result").cloned().unwrap_or_else(|| json!({}));
+            let meta = build_meta(
+                "apply",
+                opts.dry_run,
+                &opts.output,
+                &warnings,
+                Some(key.to_string()),
+                None,
+                started,
+            );
+            match mode {
+                OutputMode::Json | OutputMode::Jsonl => output_json_or_text(&meta, &result, mode),
+                OutputMode::Text | OutputMode::Tsv => {
+                    output_apply_from_value(&result);
+                    log_end(&meta);
+                }
+            }
+            return Ok(());
+        }
+    }
+
     let policy = Policy::load(opts.policy)?;
     let mut results = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
     for proposal_id in opts.proposal_ids {
         match load_proposal(&proposal_id)
             .and_then(|proposal| {
@@ -397,10 +642,21 @@ fn cmd_apply(opts: ApplyOpts) -> AppResult<()> {
                     &policy,
                 )
             }) {
-            Ok(result) => results.push(serde_json::json!({ "proposalId": proposal_id, "result": result })),
+            Ok(result) => {
+                warnings.extend(result.warnings.clone());
+                results.push(serde_json::json!({ "proposalId": proposal_id, "result": result }))
+            }
             Err(err) => {
                 if opts.continue_on_error {
-                    let error = err.to_output("apply");
+                    let error = err.to_output(loopcloser::errors::ErrorMeta {
+                        command: "apply",
+                        api_version: API_VERSION,
+                        schema_version: SCHEMA_VERSION,
+                        trace_id: opts.output.trace_id.clone(),
+                        idempotency_key: idempotency_key.clone(),
+                        dry_run: opts.dry_run,
+                        started,
+                    });
                     results.push(serde_json::json!({ "proposalId": proposal_id, "error": error }));
                 } else {
                     return Err(err);
@@ -408,16 +664,42 @@ fn cmd_apply(opts: ApplyOpts) -> AppResult<()> {
             }
         }
     }
-    if resolve_output(&opts.output) == OutputMode::Text {
-        output_apply_text(&results);
-    } else {
-        let output = serde_json::json!({ "results": results });
-        output_json_or_text("apply", &output, resolve_output(&opts.output), opts.dry_run, &[]);
+    let output = serde_json::json!({ "results": results });
+    let meta = build_meta(
+        "apply",
+        opts.dry_run,
+        &opts.output,
+        &warnings,
+        idempotency_key.clone(),
+        None,
+        started,
+    );
+    match mode {
+        OutputMode::Text | OutputMode::Tsv => {
+            output_apply_text(&results);
+            log_end(&meta);
+        }
+        OutputMode::Json | OutputMode::Jsonl => output_json_or_text(&meta, &output, mode),
+    }
+    if let Some(key) = idempotency_key {
+        let store = json!({
+            "result": output,
+            "warnings": warnings,
+            "storedAt": loopcloser::util::now_rfc3339()
+        });
+        store_idempotency(&key, &store)?;
     }
     Ok(())
 }
 
-fn cmd_loops(opts: LoopsOpts) -> AppResult<()> {
+fn cmd_loops(opts: LoopsOpts, started: Instant) -> AppResult<()> {
+    let mode = resolve_output(&opts.output);
+    if opts.no_cache || opts.cache_ttl.is_some() {
+        set_cache_override(
+            if opts.no_cache { Some(true) } else { None },
+            opts.cache_ttl.map(std::time::Duration::from_secs),
+        );
+    }
     let policy = Policy::load(opts.policy)?;
     let report = build_loops(
         &policy,
@@ -429,15 +711,65 @@ fn cmd_loops(opts: LoopsOpts) -> AppResult<()> {
             calendar_lookback_days: opts.calendar_lookback_days,
         },
     )?;
-    match resolve_output(&opts.output) {
-        OutputMode::Text => output_loops_text(&report),
-        OutputMode::Tsv => output_loops_tsv(&report),
-        OutputMode::Json => output_json_or_text("loops", &report, resolve_output(&opts.output), false, &[]),
+
+    let mut warnings = Vec::new();
+    let LoopReport {
+        generated_at,
+        items: report_items,
+        ..
+    } = report;
+
+    let mut items = report_items;
+    if let Some(since) = parse_since(&opts.since)? {
+        let (filtered, warn) = filter_loops_since(items, since);
+        items = filtered;
+        warnings.extend(warn);
     }
+    let counts = counts_from_items(&items);
+    let (paged, page) = paginate(items, opts.limit, opts.cursor.clone())?;
+
+    let report = LoopReport {
+        generated_at,
+        items: paged,
+        counts,
+    };
+
+    let meta = build_meta(
+        "loops",
+        false,
+        &opts.output,
+        &warnings,
+        None,
+        Some(page),
+        started,
+    );
+
+    match mode {
+        OutputMode::Text => {
+            output_loops_text(&report);
+            log_end(&meta);
+        }
+        OutputMode::Tsv => {
+            output_loops_tsv(&report);
+            log_end(&meta);
+        }
+        OutputMode::Json => output_json_or_text(&meta, &report, mode),
+        OutputMode::Jsonl => {
+            output_jsonl_items(&meta, &report.items);
+        }
+    }
+
     Ok(())
 }
 
-fn cmd_brief(opts: BriefOpts) -> AppResult<()> {
+fn cmd_brief(opts: BriefOpts, started: Instant) -> AppResult<()> {
+    let mode = resolve_output(&opts.output);
+    if opts.no_cache || opts.cache_ttl.is_some() {
+        set_cache_override(
+            if opts.no_cache { Some(true) } else { None },
+            opts.cache_ttl.map(std::time::Duration::from_secs),
+        );
+    }
     let policy = Policy::load(opts.policy)?;
     let things_brief = brief()?;
     let things_nudge = nudge()?;
@@ -452,22 +784,36 @@ fn cmd_brief(opts: BriefOpts) -> AppResult<()> {
         },
     )?;
 
-    if resolve_output(&opts.output) == OutputMode::Text {
+    let warnings: Vec<String> = Vec::new();
+    let meta = build_meta(
+        "brief",
+        false,
+        &opts.output,
+        &warnings,
+        None,
+        None,
+        started,
+    );
+
+    if mode == OutputMode::Text {
         output_brief_text(&things_brief, &report, &things_nudge);
-    } else if resolve_output(&opts.output) == OutputMode::Tsv {
+        log_end(&meta);
+    } else if mode == OutputMode::Tsv {
         output_loops_tsv(&report);
+        log_end(&meta);
     } else {
         let output = serde_json::json!({
             "thingsBrief": things_brief,
             "loops": report,
             "nudge": things_nudge
         });
-        output_json_or_text("brief", &output, resolve_output(&opts.output), false, &[]);
+        output_json_or_text(&meta, &output, mode);
     }
     Ok(())
 }
 
-fn cmd_review(opts: ReviewOpts) -> AppResult<()> {
+fn cmd_review(opts: ReviewOpts, started: Instant) -> AppResult<()> {
+    let mode = resolve_output(&opts.output);
     let policy = Policy::load(opts.policy)?;
     let report = build_review(
         &policy,
@@ -484,66 +830,144 @@ fn cmd_review(opts: ReviewOpts) -> AppResult<()> {
         stored.push(json!({"id": proposal.id, "path": path}));
     }
 
-    if resolve_output(&opts.output) == OutputMode::Json {
+    let warnings: Vec<String> = Vec::new();
+    let meta = build_meta(
+        "review",
+        false,
+        &opts.output,
+        &warnings,
+        None,
+        None,
+        started,
+    );
+
+    if mode == OutputMode::Json || mode == OutputMode::Jsonl {
         let output = serde_json::json!({
             "report": report_with_ids,
             "storedProposals": stored
         });
-        output_json_or_text("review", &output, resolve_output(&opts.output), false, &[]);
+        output_json_or_text(&meta, &output, mode);
     } else {
         output_review_text(&report_with_ids, &stored);
+        log_end(&meta);
     }
 
     Ok(())
 }
 
-fn cmd_calendar(opts: CalendarOpts) -> AppResult<()> {
+fn cmd_calendar(opts: CalendarOpts, started: Instant) -> AppResult<()> {
+    let mode = resolve_output(&opts.output);
     let report = build_calendar_report(opts.lookback_days)?;
-    if resolve_output(&opts.output) == OutputMode::Text {
+    let warnings: Vec<String> = Vec::new();
+    let meta = build_meta(
+        "calendar",
+        opts.dry_run,
+        &opts.output,
+        &warnings,
+        None,
+        None,
+        started,
+    );
+    if mode == OutputMode::Text || mode == OutputMode::Tsv {
         output_calendar_text(&report, opts.dry_run);
+        log_end(&meta);
     } else {
         let output = serde_json::json!({ "report": report });
-        output_json_or_text("calendar", &output, resolve_output(&opts.output), opts.dry_run, &[]);
+        output_json_or_text(&meta, &output, mode);
     }
     Ok(())
 }
 
-fn cmd_proposals(opts: ProposalsOpts) -> AppResult<()> {
+fn cmd_proposals(opts: ProposalsOpts, started: Instant) -> AppResult<()> {
     match opts.command {
-        ProposalsCommand::List(list_opts) => cmd_proposals_list(list_opts),
-        ProposalsCommand::Show(show_opts) => cmd_proposals_show(show_opts),
-        ProposalsCommand::Prune(prune_opts) => cmd_proposals_prune(prune_opts),
+        ProposalsCommand::List(list_opts) => cmd_proposals_list(list_opts, started),
+        ProposalsCommand::Show(show_opts) => cmd_proposals_show(show_opts, started),
+        ProposalsCommand::Prune(prune_opts) => cmd_proposals_prune(prune_opts, started),
     }
 }
 
-fn cmd_proposals_list(opts: ProposalsListOpts) -> AppResult<()> {
+fn cmd_proposals_list(opts: ProposalsListOpts, started: Instant) -> AppResult<()> {
+    let mode = resolve_output(&opts.output);
     let mut summaries = list_proposal_summaries()?;
     summaries.sort_by_key(|s| s.created_at.clone());
     summaries.reverse();
-    if let Some(limit) = opts.limit {
-        summaries.truncate(limit);
+    let mut warnings = Vec::new();
+    if let Some(since) = parse_since(&opts.since)? {
+        summaries = summaries
+            .into_iter()
+            .filter(|summary| match DateTime::parse_from_rfc3339(&summary.created_at) {
+                Ok(value) => value >= since,
+                Err(_) => {
+                    warnings.push(format!(
+                        "Proposal {} missing valid created_at; not filtered by --since.",
+                        summary.id
+                    ));
+                    true
+                }
+            })
+            .collect();
     }
 
-    match resolve_output(&opts.output) {
-        OutputMode::Text => output_proposals_list_text(&summaries),
-        OutputMode::Tsv => output_proposals_list_tsv(&summaries),
-        OutputMode::Json => output_json_or_text("proposals.list", &summaries, resolve_output(&opts.output), false, &[]),
+    let (paged, page) = paginate(summaries, opts.limit, opts.cursor.clone())?;
+
+    let meta = build_meta(
+        "proposals.list",
+        false,
+        &opts.output,
+        &warnings,
+        None,
+        Some(page),
+        started,
+    );
+
+    match mode {
+        OutputMode::Text => {
+            output_proposals_list_text(&paged);
+            log_end(&meta);
+        }
+        OutputMode::Tsv => {
+            output_proposals_list_tsv(&paged);
+            log_end(&meta);
+        }
+        OutputMode::Json => output_json_or_text(&meta, &paged, mode),
+        OutputMode::Jsonl => output_jsonl_items(&meta, &paged),
     }
     Ok(())
 }
 
-fn cmd_proposals_show(opts: ProposalsShowOpts) -> AppResult<()> {
+fn cmd_proposals_show(opts: ProposalsShowOpts, started: Instant) -> AppResult<()> {
     let proposal = load_proposal(&opts.proposal_id)?;
-    output_json_or_text("proposals.show", &proposal, resolve_output(&opts.output), false, &[]);
+    let warnings: Vec<String> = Vec::new();
+    let meta = build_meta(
+        "proposals.show",
+        false,
+        &opts.output,
+        &warnings,
+        None,
+        None,
+        started,
+    );
+    output_json_or_text(&meta, &proposal, resolve_output(&opts.output));
     Ok(())
 }
 
-fn cmd_proposals_prune(opts: ProposalsPruneOpts) -> AppResult<()> {
+fn cmd_proposals_prune(opts: ProposalsPruneOpts, started: Instant) -> AppResult<()> {
     let result = prune_proposals(Some(opts.keep_days), Some(opts.keep_last), opts.dry_run)?;
-    if resolve_output(&opts.output) == OutputMode::Text {
+    let warnings: Vec<String> = Vec::new();
+    let meta = build_meta(
+        "proposals.prune",
+        opts.dry_run,
+        &opts.output,
+        &warnings,
+        None,
+        None,
+        started,
+    );
+    if resolve_output(&opts.output) == OutputMode::Text || resolve_output(&opts.output) == OutputMode::Tsv {
         output_proposals_prune_text(&result);
+        log_end(&meta);
     } else {
-        output_json_or_text("proposals.prune", &result, resolve_output(&opts.output), opts.dry_run, &[]);
+        output_json_or_text(&meta, &result, resolve_output(&opts.output));
     }
     Ok(())
 }
@@ -562,31 +986,52 @@ fn cmd_tui(opts: TuiOpts) -> AppResult<()> {
     )
 }
 
-fn cmd_policy(opts: PolicyOpts) -> AppResult<()> {
+fn cmd_policy(opts: PolicyOpts, started: Instant) -> AppResult<()> {
     let path = ensure_policy_file(opts.policy)?;
-    if resolve_output(&opts.output) == OutputMode::Json {
+    let warnings: Vec<String> = Vec::new();
+    let meta = build_meta(
+        "policy",
+        false,
+        &opts.output,
+        &warnings,
+        None,
+        None,
+        started,
+    );
+    if resolve_output(&opts.output) == OutputMode::Json || resolve_output(&opts.output) == OutputMode::Jsonl {
         let mut output = serde_json::json!({"path": path});
         if opts.show {
             let contents = std::fs::read_to_string(&path)?;
             output["contents"] = serde_json::Value::String(contents);
         }
-        output_json_or_text("policy", &output, resolve_output(&opts.output), false, &[]);
+        output_json_or_text(&meta, &output, resolve_output(&opts.output));
     } else {
         println!("policy: {}", path.display());
         if opts.show {
             let contents = std::fs::read_to_string(&path)?;
             println!("\n{}", contents);
         }
+        log_end(&meta);
     }
     Ok(())
 }
 
-fn cmd_agent_help(opts: AgentHelpOpts) -> AppResult<()> {
+fn cmd_agent_help(opts: AgentHelpOpts, started: Instant) -> AppResult<()> {
     let payload = if opts.schema {
         agent_help_schema()
     } else {
         agent_help_payload()
     };
+    let warnings: Vec<String> = Vec::new();
+    let meta = build_meta(
+        "agent-help",
+        false,
+        &opts.output,
+        &warnings,
+        None,
+        None,
+        started,
+    );
     if opts.schema && opts.write {
         let path = if let Some(out) = opts.out {
             out
@@ -599,21 +1044,27 @@ fn cmd_agent_help(opts: AgentHelpOpts) -> AppResult<()> {
         std::fs::write(&path, serde_json::to_string_pretty(&payload)?)?;
         if resolve_output(&opts.output) == OutputMode::Text {
             println!("schema: {}", path.display());
+            log_end(&meta);
         } else {
             let output = json!({
                 "path": path,
                 "schema": payload
             });
-            output_json_or_text("agent-help", &output, resolve_output(&opts.output), false, &[]);
+            output_json_or_text(&meta, &output, resolve_output(&opts.output));
         }
         return Ok(());
     }
 
-    output_json_or_text("agent-help", &payload, resolve_output(&opts.output), false, &[]);
+    if resolve_output(&opts.output) == OutputMode::Text {
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+        log_end(&meta);
+    } else {
+        output_json_or_text(&meta, &payload, resolve_output(&opts.output));
+    }
     Ok(())
 }
 
-fn cmd_doctor(opts: DoctorOpts) -> AppResult<()> {
+fn cmd_doctor(opts: DoctorOpts, started: Instant) -> AppResult<()> {
     let policy = policy_path().ok();
     let proposals = list_proposal_summaries().unwrap_or_default();
     let things_cmd = std::env::var("LC_THINGS_CLI").unwrap_or_else(|_| "things-agent-cli".to_string());
@@ -635,7 +1086,8 @@ fn cmd_doctor(opts: DoctorOpts) -> AppResult<()> {
             "LC_LLM_CMD": std::env::var("LC_LLM_CMD").ok(),
             "LC_CALENDAR_CMD": std::env::var("LC_CALENDAR_CMD").ok(),
             "LC_GH_CACHE_TTL_SECONDS": std::env::var("LC_GH_CACHE_TTL_SECONDS").ok(),
-            "LC_GH_NO_CACHE": std::env::var("LC_GH_NO_CACHE").ok()
+            "LC_GH_NO_CACHE": std::env::var("LC_GH_NO_CACHE").ok(),
+            "LC_LOG_FORMAT": std::env::var("LC_LOG_FORMAT").ok()
         },
         "dependencies": {
             "gh": gh,
@@ -645,45 +1097,383 @@ fn cmd_doctor(opts: DoctorOpts) -> AppResult<()> {
         }
     });
 
-    if resolve_output(&opts.output) == OutputMode::Text {
+    let warnings: Vec<String> = Vec::new();
+    let meta = build_meta(
+        "doctor",
+        false,
+        &opts.output,
+        &warnings,
+        None,
+        None,
+        started,
+    );
+
+    if resolve_output(&opts.output) == OutputMode::Text || resolve_output(&opts.output) == OutputMode::Tsv {
         output_doctor_text(&output);
+        log_end(&meta);
     } else {
-        output_json_or_text("doctor", &output, resolve_output(&opts.output), false, &[]);
+        output_json_or_text(&meta, &output, resolve_output(&opts.output));
     }
     Ok(())
 }
 
-fn output_json_or_text<T: serde::Serialize>(
-    command: &str,
-    value: &T,
-    mode: OutputMode,
-    dry_run: bool,
-    warnings: &[String],
-) {
+fn cmd_config(opts: ConfigOpts, started: Instant) -> AppResult<()> {
+    let things_cmd = std::env::var("LC_THINGS_CLI").unwrap_or_else(|_| "things-agent-cli".to_string());
+    let output = json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "apiVersion": API_VERSION,
+        "schemaVersion": SCHEMA_VERSION,
+        "dataDir": data_dir().ok(),
+        "policyPath": policy_path().ok(),
+        "llmProvider": provider_hint(),
+        "thingsCli": things_cmd,
+        "defaults": {
+            "output": "json",
+            "safeWrites": true,
+            "ghCacheTtlSeconds": 300
+        },
+        "env": {
+            "LC_THINGS_CLI": std::env::var("LC_THINGS_CLI").ok(),
+            "LC_LLM_PROVIDER": std::env::var("LC_LLM_PROVIDER").ok(),
+            "LC_LLM_CMD": std::env::var("LC_LLM_CMD").ok(),
+            "LC_CALENDAR_CMD": std::env::var("LC_CALENDAR_CMD").ok(),
+            "LC_GH_CACHE_TTL_SECONDS": std::env::var("LC_GH_CACHE_TTL_SECONDS").ok(),
+            "LC_GH_NO_CACHE": std::env::var("LC_GH_NO_CACHE").ok(),
+            "LC_LOG_FORMAT": std::env::var("LC_LOG_FORMAT").ok()
+        }
+    });
+
+    let warnings: Vec<String> = Vec::new();
+    let meta = build_meta(
+        "config",
+        false,
+        &opts.output,
+        &warnings,
+        None,
+        None,
+        started,
+    );
+
+    if resolve_output(&opts.output) == OutputMode::Text || resolve_output(&opts.output) == OutputMode::Tsv {
+        println!("LoopCloser config");
+        if let Some(dir) = output.get("dataDir") {
+            println!("dataDir: {}", dir);
+        }
+        if let Some(policy) = output.get("policyPath") {
+            println!("policyPath: {}", policy);
+        }
+        if let Some(provider) = output.get("llmProvider").and_then(|v| v.as_str()) {
+            println!("llmProvider: {}", provider);
+        }
+        log_end(&meta);
+    } else {
+        output_json_or_text(&meta, &output, resolve_output(&opts.output));
+    }
+    Ok(())
+}
+
+fn output_json_or_text<T: serde::Serialize>(meta: &OutputMeta, value: &T, mode: OutputMode) {
+    let (envelope, duration_ms) = build_envelope(meta, value);
     match mode {
         OutputMode::Json => {
-            let output = json!({
-                "command": command,
-                "dryRun": dry_run,
-                "warnings": warnings,
-                "result": value
-            });
-            println!("{}", serde_json::to_string_pretty(&output).unwrap_or_else(|_| "{}".to_string()))
+            println!("{}", serde_json::to_string_pretty(&envelope).unwrap_or_else(|_| "{}".to_string()))
+        }
+        OutputMode::Jsonl => {
+            println!("{}", serde_json::to_string(&envelope).unwrap_or_else(|_| "{}".to_string()))
         }
         OutputMode::Text | OutputMode::Tsv => {
             println!("{}", serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".to_string()))
         }
     }
+    log_event(
+        "info",
+        "end",
+        meta.command,
+        meta.trace_id.as_deref(),
+        json!({ "durationMs": duration_ms }),
+    );
 }
 
-fn output_capture(proposal: &Proposal, path: &std::path::Path, mode: OutputMode) {
+fn build_envelope<T: serde::Serialize>(meta: &OutputMeta, value: &T) -> (serde_json::Value, u64) {
+    let generated_at = loopcloser::util::now_rfc3339();
+    let timezone = loopcloser::util::timezone_offset();
+    let duration_ms = meta.started.elapsed().as_millis() as u64;
+    let result = serde_json::to_value(value).unwrap_or_else(|_| json!(null));
+    let mut envelope = json!({
+        "command": meta.command,
+        "apiVersion": API_VERSION,
+        "schemaVersion": SCHEMA_VERSION,
+        "generatedAt": generated_at,
+        "timezone": timezone,
+        "durationMs": duration_ms,
+        "traceId": meta.trace_id.as_deref(),
+        "idempotencyKey": meta.idempotency_key.as_deref(),
+        "dryRun": meta.dry_run,
+        "warnings": meta.warnings,
+        "result": result
+    });
+    if let Some(page) = &meta.page {
+        if let Ok(value) = serde_json::to_value(page) {
+            envelope["page"] = value;
+        }
+    }
+    (envelope, duration_ms)
+}
+
+fn output_jsonl_items<T: serde::Serialize>(meta: &OutputMeta, items: &[T]) {
+    let generated_at = loopcloser::util::now_rfc3339();
+    let timezone = loopcloser::util::timezone_offset();
+    let duration_ms = meta.started.elapsed().as_millis() as u64;
+    for item in items {
+        let result = serde_json::to_value(item).unwrap_or_else(|_| json!(null));
+        let mut envelope = json!({
+            "command": meta.command,
+            "apiVersion": API_VERSION,
+            "schemaVersion": SCHEMA_VERSION,
+            "generatedAt": generated_at,
+            "timezone": timezone,
+            "durationMs": duration_ms,
+            "traceId": meta.trace_id.as_deref(),
+            "idempotencyKey": meta.idempotency_key.as_deref(),
+            "dryRun": meta.dry_run,
+            "warnings": meta.warnings,
+            "result": result
+        });
+        if let Some(page) = &meta.page {
+            if let Ok(value) = serde_json::to_value(page) {
+                envelope["page"] = value;
+            }
+        }
+        println!("{}", serde_json::to_string(&envelope).unwrap_or_else(|_| "{}".to_string()));
+    }
+    log_event(
+        "info",
+        "end",
+        meta.command,
+        meta.trace_id.as_deref(),
+        json!({ "durationMs": duration_ms }),
+    );
+}
+
+fn log_end(meta: &OutputMeta) {
+    let duration_ms = meta.started.elapsed().as_millis() as u64;
+    log_event(
+        "info",
+        "end",
+        meta.command,
+        meta.trace_id.as_deref(),
+        json!({ "durationMs": duration_ms }),
+    );
+}
+
+fn warnings_from_value(value: &serde_json::Value) -> Vec<String> {
+    value
+        .get("warnings")
+        .and_then(|v| v.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(|s| s.to_string()))
+                .collect::<Vec<String>>()
+        })
+        .unwrap_or_default()
+}
+
+fn output_capture_from_value(value: &serde_json::Value, mode: OutputMode) {
+    let proposal_val = value.get("proposal");
+    let path_val = value.get("path").and_then(|v| v.as_str()).map(PathBuf::from);
+    if let (Some(proposal_val), Some(path)) = (proposal_val, path_val) {
+        if let Ok(proposal) = serde_json::from_value::<Proposal>(proposal_val.clone()) {
+            if let Some(applied_val) = value.get("applied") {
+                if let Ok(applied) = serde_json::from_value::<ApplyResult>(applied_val.clone()) {
+                    if mode == OutputMode::Text || mode == OutputMode::Tsv {
+                        println!(
+                            "proposal: {}\nsummary: {}\npath: {}\napplied: {}",
+                            proposal.id,
+                            proposal.summary,
+                            path.display(),
+                            serde_json::to_string_pretty(&applied).unwrap_or_else(|_| "{}".to_string())
+                        );
+                        return;
+                    }
+                    return;
+                }
+            }
+            if mode == OutputMode::Text || mode == OutputMode::Tsv {
+                println!(
+                    "proposal: {}\nsummary: {}\npath: {}",
+                    proposal.id,
+                    proposal.summary,
+                    path.display()
+                );
+                return;
+            }
+            return;
+        }
+    }
+    println!("{}", serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".to_string()));
+}
+
+fn output_apply_from_value(value: &serde_json::Value) {
+    if let Some(results) = value.get("results").and_then(|v| v.as_array()) {
+        output_apply_text(results);
+    } else {
+        println!("{}", serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".to_string()));
+    }
+}
+
+fn parse_since(value: &Option<String>) -> AppResult<Option<DateTime<FixedOffset>>> {
+    let since = match value {
+        Some(value) if !value.trim().is_empty() => value.trim(),
+        _ => return Ok(None),
+    };
+    let parsed = DateTime::parse_from_rfc3339(since)
+        .map_err(|_| AppError::validation_field("invalid_since", "since must be RFC3339", "since"))?;
+    Ok(Some(parsed))
+}
+
+fn parse_cursor(value: Option<String>) -> AppResult<usize> {
+    if let Some(raw) = value {
+        if raw.trim().is_empty() {
+            return Ok(0);
+        }
+        return raw
+            .parse::<usize>()
+            .map_err(|_| AppError::validation_field("invalid_cursor", "cursor must be an integer offset", "cursor"));
+    }
+    Ok(0)
+}
+
+fn paginate<T: Clone>(
+    items: Vec<T>,
+    limit: Option<usize>,
+    cursor: Option<String>,
+) -> AppResult<(Vec<T>, PageInfo)> {
+    let total = items.len();
+    let start = parse_cursor(cursor.clone())?;
+    let limit = limit.unwrap_or_else(|| total.saturating_sub(start));
+    let end = std::cmp::min(start + limit, total);
+    let has_more = end < total;
+    let next_cursor = if has_more { Some(end.to_string()) } else { None };
+    let page = PageInfo {
+        total,
+        limit,
+        cursor,
+        next_cursor: next_cursor.clone(),
+        has_more,
+    };
+    if start >= total {
+        return Ok((Vec::new(), page));
+    }
+    Ok((items[start..end].to_vec(), page))
+}
+
+fn loop_item_timestamp(item: &LoopItem) -> Option<DateTime<FixedOffset>> {
+    item.meta
+        .get("updatedAt")
+        .and_then(|v| v.as_str())
+        .or_else(|| item.meta.get("start").and_then(|v| v.as_str()))
+        .or_else(|| item.meta.get("end").and_then(|v| v.as_str()))
+        .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+}
+
+fn filter_loops_since(
+    items: Vec<LoopItem>,
+    since: DateTime<FixedOffset>,
+) -> (Vec<LoopItem>, Vec<String>) {
+    let mut warnings = Vec::new();
+    let mut missing = 0usize;
+    let mut filtered = Vec::new();
+    for item in items {
+        match loop_item_timestamp(&item) {
+            Some(timestamp) => {
+                if timestamp >= since {
+                    filtered.push(item);
+                }
+            }
+            None => {
+                missing += 1;
+                filtered.push(item);
+            }
+        }
+    }
+    if missing > 0 {
+        warnings.push(format!(
+            "{missing} loop items missing timestamps; --since filter ignored them."
+        ));
+    }
+    (filtered, warnings)
+}
+
+fn counts_from_items(items: &[LoopItem]) -> serde_json::Value {
+    let mut github_prs = 0usize;
+    let mut github_issues = 0usize;
+    let mut things_waiting = 0usize;
+    let mut calendar_followups = 0usize;
+    for item in items {
+        match item.source.as_str() {
+            "github/pr" => github_prs += 1,
+            "github/issue" => github_issues += 1,
+            "things/waiting" => things_waiting += 1,
+            "calendar/followup" => calendar_followups += 1,
+            _ => {}
+        }
+    }
+    let mut counts = serde_json::Map::new();
+    counts.insert("github_prs".to_string(), json!(github_prs));
+    counts.insert("github_issues".to_string(), json!(github_issues));
+    counts.insert("things_waiting".to_string(), json!(things_waiting));
+    counts.insert(
+        "calendar_missing_followups".to_string(),
+        json!(calendar_followups),
+    );
+    serde_json::Value::Object(counts)
+}
+
+fn emit_error_output(output: &loopcloser::errors::ErrorEnvelope, mode: OutputMode) {
     match mode {
-        OutputMode::Json => {
+        OutputMode::Jsonl => {
+            println!("{}", serde_json::to_string(output).unwrap_or_else(|_| "{}".to_string()))
+        }
+        _ => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(output).unwrap_or_else(|_| "{}".to_string())
+            )
+        }
+    }
+}
+
+fn log_event(level: &str, event: &str, command: &str, trace_id: Option<&str>, data: serde_json::Value) {
+    let format = std::env::var("LC_LOG_FORMAT").unwrap_or_default();
+    if format.is_empty() {
+        return;
+    }
+    let timestamp = loopcloser::util::now_rfc3339();
+    if format == "json" {
+        let output = json!({
+            "ts": timestamp,
+            "level": level,
+            "event": event,
+            "command": command,
+            "traceId": trace_id,
+            "data": data
+        });
+        eprintln!("{}", serde_json::to_string(&output).unwrap_or_else(|_| "{}".to_string()));
+    } else if format == "text" {
+        let trace = trace_id.unwrap_or("-");
+        eprintln!("[{}] {} {} {} {}", timestamp, level, event, command, trace);
+    }
+}
+
+fn output_capture(meta: &OutputMeta, proposal: &Proposal, path: &std::path::Path, mode: OutputMode) {
+    match mode {
+        OutputMode::Json | OutputMode::Jsonl => {
             let output = serde_json::json!({
                 "proposal": proposal,
                 "path": path
             });
-            output_json_or_text("capture", &output, mode, false, &proposal.warnings);
+            output_json_or_text(meta, &output, mode);
         }
         OutputMode::Text | OutputMode::Tsv => {
             println!(
@@ -697,19 +1487,20 @@ fn output_capture(proposal: &Proposal, path: &std::path::Path, mode: OutputMode)
 }
 
 fn output_capture_applied(
+    meta: &OutputMeta,
     proposal: &Proposal,
     path: &std::path::Path,
     applied: &ApplyResult,
     mode: OutputMode,
 ) {
     match mode {
-        OutputMode::Json => {
+        OutputMode::Json | OutputMode::Jsonl => {
             let output = serde_json::json!({
                 "proposal": proposal,
                 "path": path,
                 "applied": applied
             });
-            output_json_or_text("capture", &output, mode, false, &proposal.warnings);
+            output_json_or_text(meta, &output, mode);
         }
         OutputMode::Text | OutputMode::Tsv => {
             println!(
@@ -901,17 +1692,32 @@ fn agent_help_payload() -> serde_json::Value {
     json!({
         "name": "loopcloser",
         "version": env!("CARGO_PKG_VERSION"),
+        "apiVersion": API_VERSION,
+        "schemaVersion": SCHEMA_VERSION,
         "description": "Local loop-closing assistant with JSON-first CLI/TUI.",
         "principles": [
             "json-default-output",
             "structured-errors",
             "typed-exit-codes",
+            "jsonl-streaming",
             "brief-commands",
             "safe-guardrails",
             "bulk-operations",
             "self-contained-state",
             "health-introspection"
         ],
+        "outputFormats": ["json", "jsonl", "text", "tsv"],
+        "capabilities": {
+            "supportsJsonl": true,
+            "supportsTsv": true,
+            "supportsCursor": true,
+            "supportsTraceId": true,
+            "supportsIdempotencyKey": true,
+            "supportsDryRun": true,
+            "supportsSchemaWrite": true,
+            "supportsLogging": true,
+            "supportsConfig": true
+        },
         "commands": [
             {"name": "capture", "summary": "Distill text into edits/tasks", "examples": ["lc capture \"<text>\" --llm --create"]},
             {"name": "apply", "summary": "Apply proposal(s)", "examples": ["lc apply <proposal-id> --confirm", "lc apply <id1> <id2> --continue-on-error"]},
@@ -922,6 +1728,7 @@ fn agent_help_payload() -> serde_json::Value {
             {"name": "proposals", "summary": "Proposal lifecycle", "examples": ["lc proposals list", "lc proposals prune --dry-run"]},
             {"name": "doctor", "summary": "Diagnostics", "examples": ["lc doctor"]},
             {"name": "agent-help", "summary": "Machine-readable help", "examples": ["lc agent-help"]},
+            {"name": "config", "summary": "Resolved config", "examples": ["lc config"]},
             {"name": "tui", "summary": "Minimal TUI", "examples": ["lc tui --calendar"]}
         ],
         "env": {
@@ -930,7 +1737,8 @@ fn agent_help_payload() -> serde_json::Value {
             "LC_LLM_CMD": "Custom LLM command",
             "LC_CALENDAR_CMD": "Calendar JSON provider",
             "LC_GH_CACHE_TTL_SECONDS": "GitHub cache TTL seconds",
-            "LC_GH_NO_CACHE": "Disable GitHub cache"
+            "LC_GH_NO_CACHE": "Disable GitHub cache",
+            "LC_LOG_FORMAT": "Structured logging (json|text)"
         },
         "defaults": {
             "output": "json",
@@ -941,16 +1749,36 @@ fn agent_help_payload() -> serde_json::Value {
 }
 
 fn agent_help_schema() -> serde_json::Value {
+    let page_schema = json!({
+        "type": "object",
+        "properties": {
+            "total": { "type": "integer" },
+            "limit": { "type": "integer" },
+            "cursor": { "type": ["string", "null"] },
+            "nextCursor": { "type": ["string", "null"] },
+            "hasMore": { "type": "boolean" }
+        },
+        "required": ["total", "limit", "hasMore"]
+    });
     let envelope = |result: serde_json::Value| {
         json!({
             "type": "object",
             "additionalProperties": false,
             "properties": {
                 "command": { "type": "string" },
+                "apiVersion": { "type": "string" },
+                "schemaVersion": { "type": "string" },
+                "generatedAt": { "type": "string" },
+                "timezone": { "type": "string" },
+                "durationMs": { "type": "integer" },
+                "traceId": { "type": ["string", "null"] },
+                "idempotencyKey": { "type": ["string", "null"] },
                 "dryRun": { "type": "boolean" },
+                "warnings": { "type": "array", "items": { "type": "string" } },
+                "page": page_schema.clone(),
                 "result": result
             },
-            "required": ["command", "dryRun", "result"]
+            "required": ["command", "apiVersion", "schemaVersion", "generatedAt", "timezone", "durationMs", "dryRun", "warnings", "result"]
         })
     };
 
@@ -1088,12 +1916,32 @@ fn agent_help_schema() -> serde_json::Value {
             "properties": {
                 "name": { "type": "string" },
                 "version": { "type": "string" },
+                "apiVersion": { "type": "string" },
+                "schemaVersion": { "type": "string" },
                 "description": { "type": "string" },
                 "principles": { "type": "array", "items": { "type": "string" } },
+                "outputFormats": { "type": "array", "items": { "type": "string" } },
+                "capabilities": { "type": "object" },
                 "commands": { "type": "array" },
+                "env": { "type": "object" },
+                "schemaHint": { "type": "string" }
+            },
+            "required": ["name", "version", "apiVersion", "schemaVersion"]
+        })),
+        "config": envelope(json!({
+            "type": "object",
+            "properties": {
+                "version": { "type": "string" },
+                "apiVersion": { "type": "string" },
+                "schemaVersion": { "type": "string" },
+                "dataDir": { "type": ["string", "null"] },
+                "policyPath": { "type": ["string", "null"] },
+                "llmProvider": { "type": "string" },
+                "thingsCli": { "type": "string" },
+                "defaults": { "type": "object" },
                 "env": { "type": "object" }
             },
-            "required": ["name", "version"]
+            "required": ["version", "apiVersion", "schemaVersion"]
         })),
         "doctor": envelope(json!({
             "type": "object",
@@ -1107,7 +1955,37 @@ fn agent_help_schema() -> serde_json::Value {
                 "dependencies": { "type": "object" }
             },
             "required": ["ok", "version"]
-        }))
+        })),
+        "error": json!({
+            "type": "object",
+            "properties": {
+                "command": { "type": "string" },
+                "apiVersion": { "type": "string" },
+                "schemaVersion": { "type": "string" },
+                "generatedAt": { "type": "string" },
+                "timezone": { "type": "string" },
+                "durationMs": { "type": "integer" },
+                "traceId": { "type": ["string", "null"] },
+                "idempotencyKey": { "type": ["string", "null"] },
+                "dryRun": { "type": "boolean" },
+                "error": {
+                    "type": "object",
+                    "properties": {
+                        "errorCode": { "type": "string" },
+                        "errorType": { "type": "string" },
+                        "message": { "type": "string" },
+                        "field": { "type": ["string", "null"] },
+                        "input": { "type": ["string", "null"] },
+                        "expected": { "type": ["string", "null"] },
+                        "retryable": { "type": "boolean" },
+                        "userAction": { "type": ["string", "null"] },
+                        "exitCode": { "type": "integer" }
+                    },
+                    "required": ["errorCode", "errorType", "message", "retryable", "exitCode"]
+                }
+            },
+            "required": ["command", "apiVersion", "schemaVersion", "generatedAt", "timezone", "durationMs", "dryRun", "error"]
+        })
     });
 
     json!({
@@ -1163,6 +2041,68 @@ fn default_schema_path() -> AppResult<PathBuf> {
     Ok(dir.join(filename))
 }
 
+fn output_mode_from_command(command: &Commands) -> OutputMode {
+    match command {
+        Commands::Capture(opts) => resolve_output(&opts.output),
+        Commands::Apply(opts) => resolve_output(&opts.output),
+        Commands::Loops(opts) => resolve_output(&opts.output),
+        Commands::Brief(opts) => resolve_output(&opts.output),
+        Commands::Review(opts) => resolve_output(&opts.output),
+        Commands::Calendar(opts) => resolve_output(&opts.output),
+        Commands::Proposals(ProposalsOpts { command }) => match command {
+            ProposalsCommand::List(opts) => resolve_output(&opts.output),
+            ProposalsCommand::Show(opts) => resolve_output(&opts.output),
+            ProposalsCommand::Prune(opts) => resolve_output(&opts.output),
+        },
+        Commands::AgentHelp(opts) => resolve_output(&opts.output),
+        Commands::Config(opts) => resolve_output(&opts.output),
+        Commands::Doctor(opts) => resolve_output(&opts.output),
+        Commands::Policy(opts) => resolve_output(&opts.output),
+        Commands::Tui(_) => OutputMode::Text,
+    }
+}
+
+fn trace_id_from_command(command: &Commands) -> Option<String> {
+    match command {
+        Commands::Capture(opts) => opts.output.trace_id.clone(),
+        Commands::Apply(opts) => opts.output.trace_id.clone(),
+        Commands::Loops(opts) => opts.output.trace_id.clone(),
+        Commands::Brief(opts) => opts.output.trace_id.clone(),
+        Commands::Review(opts) => opts.output.trace_id.clone(),
+        Commands::Calendar(opts) => opts.output.trace_id.clone(),
+        Commands::Proposals(ProposalsOpts { command }) => match command {
+            ProposalsCommand::List(opts) => opts.output.trace_id.clone(),
+            ProposalsCommand::Show(opts) => opts.output.trace_id.clone(),
+            ProposalsCommand::Prune(opts) => opts.output.trace_id.clone(),
+        },
+        Commands::AgentHelp(opts) => opts.output.trace_id.clone(),
+        Commands::Config(opts) => opts.output.trace_id.clone(),
+        Commands::Doctor(opts) => opts.output.trace_id.clone(),
+        Commands::Policy(opts) => opts.output.trace_id.clone(),
+        Commands::Tui(_) => None,
+    }
+}
+
+fn idempotency_from_command(command: &Commands) -> Option<String> {
+    match command {
+        Commands::Capture(opts) => opts.idempotency_key.clone(),
+        Commands::Apply(opts) => opts.idempotency_key.clone(),
+        _ => None,
+    }
+}
+
+fn dry_run_from_command(command: &Commands) -> bool {
+    match command {
+        Commands::Apply(opts) => opts.dry_run,
+        Commands::Calendar(opts) => opts.dry_run,
+        Commands::Proposals(ProposalsOpts { command }) => match command {
+            ProposalsCommand::Prune(opts) => opts.dry_run,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 fn command_name(command: &Commands) -> &'static str {
     match command {
         Commands::Capture(_) => "capture",
@@ -1171,8 +2111,13 @@ fn command_name(command: &Commands) -> &'static str {
         Commands::Brief(_) => "brief",
         Commands::Review(_) => "review",
         Commands::Calendar(_) => "calendar",
-        Commands::Proposals(_) => "proposals",
+        Commands::Proposals(opts) => match opts.command {
+            ProposalsCommand::List(_) => "proposals.list",
+            ProposalsCommand::Show(_) => "proposals.show",
+            ProposalsCommand::Prune(_) => "proposals.prune",
+        },
         Commands::AgentHelp(_) => "agent-help",
+        Commands::Config(_) => "config",
         Commands::Doctor(_) => "doctor",
         Commands::Tui(_) => "tui",
         Commands::Policy(_) => "policy",

@@ -7,11 +7,12 @@ Local loop-closing assistant for your homelab. JSON-first CLI (`lc`) + minimal T
 LoopCloser is built for agents and automations:
 
 - JSON output by default for every command
-- structured error objects (machine-readable `error_code`, `field`, `expected`) + typed exit codes
-- text output only when you explicitly pass `--text`
+- structured error envelopes (machine-readable `errorCode`, `errorType`, `retryable`) + typed exit codes
+- JSONL + TSV support for list outputs
+- text output only when you explicitly pass `--text` or `--format text`
 - no writes without explicit `--apply` or `lc apply`
 - `lc agent-help` and `lc doctor` for machine-readable metadata and health checks
-- JSON envelope for every command: `{ "command", "dryRun", "result" }`
+- JSON envelope for every command with `apiVersion`, `schemaVersion`, `generatedAt`, `durationMs`, `warnings`, `traceId`
 
 ## Install
 
@@ -97,6 +98,7 @@ Used for review requests + assigned issues. Cached by default.
 
 - Disable cache: `LC_GH_NO_CACHE=1`
 - Cache TTL seconds: `LC_GH_CACHE_TTL_SECONDS=300`
+- CLI overrides: `lc loops --no-cache`, `lc loops --cache-ttl 120`
 
 ### Things (`things-agent-cli`)
 
@@ -183,17 +185,70 @@ lc brief --text
 lc loops --format text
 ```
 
-Example shape:
+Additional formats:
+
+```bash
+lc loops --format jsonl
+lc proposals list --format tsv
+```
+
+JSONL emits one envelope per list item (loops / proposals list).
+
+Envelope shape (truncated):
 
 ```json
 {
   "command": "capture",
+  "apiVersion": "2026-01-25",
+  "schemaVersion": "2026-01-25",
+  "generatedAt": "2026-01-25T12:00:00-08:00",
+  "timezone": "-08:00",
+  "durationMs": 12,
+  "traceId": "trace-123",
+  "idempotencyKey": "key-abc",
   "dryRun": false,
+  "warnings": [],
   "result": {
     "proposal": {"id": "..."},
     "path": "/path/to/proposal.json"
   }
 }
+```
+
+## Pagination / cursors
+
+List commands support cursor-based pagination and `--since` filtering (RFC3339):
+
+```bash
+lc loops --limit 20 --cursor 0
+lc loops --since 2026-01-20T00:00:00-08:00
+lc proposals list --limit 50 --cursor 50
+```
+
+Page metadata is returned in the envelope `page` object.
+
+## Idempotency + trace IDs
+
+Safe retries for writes:
+
+```bash
+lc capture "<text>" --apply --idempotency-key capture-001
+lc apply <proposal-id> --idempotency-key apply-001
+```
+
+Trace IDs (echoed in output + logs):
+
+```bash
+lc loops --trace-id run-123
+```
+
+## Structured logging
+
+Structured logs to stderr when enabled:
+
+```bash
+LC_LOG_FORMAT=json lc loops
+LC_LOG_FORMAT=text lc apply <proposal-id>
 ```
 
 ## Guardrails (enforced)
@@ -225,5 +280,7 @@ Agent metadata + diagnostics:
 ```bash
 lc agent-help
 lc agent-help --schema
+lc agent-help --schema --write
 lc doctor
+lc config
 ```

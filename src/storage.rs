@@ -4,6 +4,8 @@ use directories::ProjectDirs;
 use std::fs;
 use std::path::{Path, PathBuf};
 use chrono::{DateTime, Local};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 
 fn project_dirs() -> AppResult<ProjectDirs> {
     ProjectDirs::from("dev", "haasonsaas", "loopcloser")
@@ -81,6 +83,38 @@ pub fn list_proposal_summaries() -> AppResult<Vec<ProposalSummary>> {
 
 pub fn proposal_deep_link(id: &str) -> String {
     format!("loopcloser://proposal/{}", id)
+}
+
+fn idempotency_dir() -> AppResult<PathBuf> {
+    Ok(data_dir()?.join("idempotency"))
+}
+
+fn key_hash(key: &str) -> String {
+    let mut hasher = DefaultHasher::new();
+    key.hash(&mut hasher);
+    format!("{:x}", hasher.finish())
+}
+
+pub fn idempotency_path(key: &str) -> AppResult<PathBuf> {
+    Ok(idempotency_dir()?.join(format!("{}.json", key_hash(key))))
+}
+
+pub fn load_idempotency(key: &str) -> AppResult<Option<serde_json::Value>> {
+    let path = idempotency_path(key)?;
+    if !path.exists() {
+        return Ok(None);
+    }
+    let raw = fs::read_to_string(&path)?;
+    let value = serde_json::from_str(&raw)?;
+    Ok(Some(value))
+}
+
+pub fn store_idempotency(key: &str, value: &serde_json::Value) -> AppResult<PathBuf> {
+    let dir = idempotency_dir()?;
+    fs::create_dir_all(&dir)?;
+    let path = idempotency_path(key)?;
+    fs::write(&path, serde_json::to_string_pretty(value)?)?;
+    Ok(path)
 }
 
 pub fn delete_proposal(id: &str) -> AppResult<()> {

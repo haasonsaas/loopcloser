@@ -14,6 +14,15 @@ pub fn now_rfc3339() -> String {
     now.to_rfc3339()
 }
 
+pub fn timezone_offset() -> String {
+    let offset_seconds = Local::now().offset().local_minus_utc();
+    let sign = if offset_seconds >= 0 { '+' } else { '-' };
+    let seconds = offset_seconds.abs();
+    let hours = seconds / 3600;
+    let minutes = (seconds % 3600) / 60;
+    format!("{}{:02}:{:02}", sign, hours, minutes)
+}
+
 pub fn read_stdin() -> anyhow::Result<String> {
     let mut buf = String::new();
     std::io::stdin().read_to_string(&mut buf)?;

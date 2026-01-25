@@ -1,11 +1,31 @@
 use crate::errors::{AppError, AppResult};
 use crate::storage::data_dir;
+use once_cell::sync::Lazy;
 use serde::Deserialize;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
+
+#[derive(Default, Clone)]
+struct CacheOverride {
+    no_cache: Option<bool>,
+    ttl: Option<Duration>,
+}
+
+static CACHE_OVERRIDE: Lazy<Mutex<CacheOverride>> = Lazy::new(|| Mutex::new(CacheOverride::default()));
+
+pub fn set_cache_override(no_cache: Option<bool>, ttl: Option<Duration>) {
+    let mut guard = CACHE_OVERRIDE.lock().unwrap();
+    if no_cache.is_some() {
+        guard.no_cache = no_cache;
+    }
+    if ttl.is_some() {
+        guard.ttl = ttl;
+    }
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct GhRepo {
@@ -177,6 +197,10 @@ fn extract_pr_state(value: &serde_json::Value) -> Option<String> {
 }
 
 fn cache_enabled() -> bool {
+    let override_state = CACHE_OVERRIDE.lock().unwrap().clone();
+    if let Some(no_cache) = override_state.no_cache {
+        return !no_cache;
+    }
     match std::env::var("LC_GH_NO_CACHE") {
         Ok(value) if value == "1" || value.to_lowercase() == "true" => false,
         _ => true,
@@ -184,6 +208,10 @@ fn cache_enabled() -> bool {
 }
 
 fn cache_ttl() -> Duration {
+    let override_state = CACHE_OVERRIDE.lock().unwrap().clone();
+    if let Some(ttl) = override_state.ttl {
+        return ttl;
+    }
     let seconds = std::env::var("LC_GH_CACHE_TTL_SECONDS")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
