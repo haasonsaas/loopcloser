@@ -156,6 +156,31 @@ fn parse_capture(text: &str, policy: &Policy) -> CaptureDraft {
 }
 
 fn propose_tasks(draft: &CaptureDraft) -> Vec<TaskDraft> {
+    // Preferred shape for common clipboard pastes:
+    //   Title line
+    //   - bullet
+    //   - bullet
+    // => one task (title=Title line, checklist=bullets)
+    if let Some(title) = draft.title.clone() {
+        if !draft.checklist.is_empty() && !title.trim().is_empty() {
+            let t = normalize_title(&title);
+            if !t.is_empty() {
+                return vec![TaskDraft {
+                    title: t,
+                    notes: draft.notes.clone(),
+                    tags: draft.tags.clone(),
+                    urls: draft.urls.clone(),
+                    project: draft.project.clone(),
+                    area: draft.area.clone(),
+                    checklist: draft.checklist.clone(),
+                }];
+            }
+        }
+    }
+
+    // Otherwise:
+    // - If the input is just bullets, propose up to 3 tasks (one per bullet).
+    // - Else, split a single-line title into up to 3 tasks.
     let mut tasks = Vec::new();
     let mut candidates: Vec<String> = Vec::new();
 

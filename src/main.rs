@@ -207,6 +207,12 @@ fn cmd_capture(opts: CaptureOpts) -> AppResult<()> {
         opts.input.unwrap_or_default()
     };
 
+    // Convenience: many shells don't interpret "\n" inside quotes.
+    // Treat literal backslash sequences as newlines/tabs so:
+    //   lc capture "Title\n- a\n- b" --create
+    // behaves like a multi-line paste.
+    let input = input.replace("\\n", "\n").replace("\\t", "\t");
+
     let proposal = capture_text(
         &input,
         &policy,
