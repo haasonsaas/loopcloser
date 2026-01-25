@@ -414,6 +414,9 @@ struct SourcesListOpts {
     /// Filter by source name, source id, or filename (repeatable, comma-separated)
     #[arg(long, value_delimiter = ',')]
     only: Vec<String>,
+    /// Field selection for JSON outputs (comma-separated)
+    #[arg(long)]
+    fields: Option<String>,
     #[command(flatten)]
     output: OutputOpts,
 }
@@ -425,6 +428,9 @@ struct SourcesShowOpts {
     /// Path to a source directory (defaults to sources.d)
     #[arg(long)]
     path: Option<PathBuf>,
+    /// Emit raw file contents without schema validation
+    #[arg(long)]
+    raw: bool,
     #[command(flatten)]
     output: OutputOpts,
 }
@@ -1716,6 +1722,7 @@ fn cmd_sources_list(opts: SourcesListOpts, started: Instant) -> AppResult<()> {
         &json!({
             "path": opts.path.clone(),
             "only": opts.only.clone(),
+            "fields": opts.fields.clone(),
             "jsonStream": opts.output.json_stream
         }),
     );
@@ -1752,6 +1759,32 @@ fn cmd_sources_list(opts: SourcesListOpts, started: Instant) -> AppResult<()> {
         None,
         started,
     );
+
+    let mut fields = if matches!(mode, OutputMode::Json | OutputMode::Jsonl | OutputMode::JsonStream) {
+        parse_fields(
+            &opts.fields,
+            &[
+                "path",
+                "name",
+                "source",
+                "enabled",
+                "hasCommand",
+                "hasItems",
+                "itemsCount",
+                "ok",
+                "errors",
+                "warnings",
+                "has_command",
+                "has_items",
+                "items_count",
+            ],
+        )?
+    } else {
+        None
+    };
+    if let Some(fields) = fields.as_deref_mut() {
+        normalize_source_list_fields(fields);
+    }
 
     match mode {
         OutputMode::Text => {
@@ -1825,24 +1858,68 @@ fn cmd_sources_list(opts: SourcesListOpts, started: Instant) -> AppResult<()> {
             log_end(&meta);
         }
         OutputMode::Json => {
-            let output = json!({
-                "root": root,
-                "results": results,
-                "summary": summary
-            });
-            output_json_or_text(&meta, &output, mode);
+            if let Some(fields) = fields.as_deref() {
+                let projected: Vec<serde_json::Value> = results
+                    .iter()
+                    .map(|item| {
+                        let value = serde_json::to_value(item).unwrap_or_else(|_| json!(null));
+                        project_value_fields(&value, fields)
+                    })
+                    .collect();
+                let output = json!({
+                    "root": root,
+                    "results": projected,
+                    "summary": summary
+                });
+                output_json_or_text(&meta, &output, mode);
+            } else {
+                let output = json!({
+                    "root": root,
+                    "results": results,
+                    "summary": summary
+                });
+                output_json_or_text(&meta, &output, mode);
+            }
         }
         OutputMode::Jsonl => {
-            output_jsonl_values(&meta, &results);
+            if let Some(fields) = fields.as_deref() {
+                let projected: Vec<serde_json::Value> = results
+                    .iter()
+                    .map(|item| {
+                        let value = serde_json::to_value(item).unwrap_or_else(|_| json!(null));
+                        project_value_fields(&value, fields)
+                    })
+                    .collect();
+                output_jsonl_values(&meta, &projected);
+            } else {
+                output_jsonl_values(&meta, &results);
+            }
         }
         OutputMode::JsonStream => {
-            output_json_stream_sources(
-                &meta,
-                &results,
-                &summary,
-                "source",
-                |item| Some(item.path.to_string_lossy().to_string()),
-            );
+            if let Some(fields) = fields.as_deref() {
+                let projected: Vec<serde_json::Value> = results
+                    .iter()
+                    .map(|item| {
+                        let value = serde_json::to_value(item).unwrap_or_else(|_| json!(null));
+                        project_value_fields(&value, fields)
+                    })
+                    .collect();
+                output_json_stream_sources(
+                    &meta,
+                    &projected,
+                    &summary,
+                    "source",
+                    |item| item.get("path").and_then(|val| val.as_str()).map(|val| val.to_string()),
+                );
+            } else {
+                output_json_stream_sources(
+                    &meta,
+                    &results,
+                    &summary,
+                    "source",
+                    |item| Some(item.path.to_string_lossy().to_string()),
+                );
+            }
         }
     }
     Ok(())
@@ -1856,10 +1933,11 @@ fn cmd_sources_show(opts: SourcesShowOpts, started: Instant) -> AppResult<()> {
         &json!({
             "target": opts.target.clone(),
             "path": opts.path.clone(),
+            "raw": opts.raw,
             "jsonStream": opts.output.json_stream
         }),
     );
-    let details = show_source(&opts.target, opts.path.clone())?;
+    let details = show_source(&opts.target, opts.path.clone(), opts.raw)?;
     let mut warnings = Vec::new();
     for warning in &details.warnings {
         warnings.push(warning.clone());
@@ -1877,6 +1955,14 @@ fn cmd_sources_show(opts: SourcesShowOpts, started: Instant) -> AppResult<()> {
 
     match mode {
         OutputMode::Text => {
+            if opts.raw {
+                match &details.raw {
+                    serde_json::Value::String(raw) => println!("{}", raw),
+                    value => println!("{}", serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".to_string())),
+                }
+                log_end(&meta);
+                return Ok(());
+            }
             println!("Source: {}", details.path.display());
             if let Some(name) = details.name.as_deref() {
                 println!("Name: {}", name);
@@ -2619,6 +2705,22 @@ fn parse_fields(
         return Ok(None);
     }
     Ok(Some(parsed))
+}
+
+fn normalize_source_list_fields(fields: &mut [FieldSpec]) {
+    for spec in fields {
+        if let Some(root) = spec.path.get_mut(0) {
+            let replacement = match root.as_str() {
+                "has_command" => Some("hasCommand"),
+                "has_items" => Some("hasItems"),
+                "items_count" => Some("itemsCount"),
+                _ => None,
+            };
+            if let Some(replacement) = replacement {
+                *root = replacement.to_string();
+            }
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -3946,7 +4048,7 @@ fn agent_help_payload() -> serde_json::Value {
             {"name": "review", "summary": "Weekly cleanup report", "examples": ["lc review --text"]},
             {"name": "calendar", "summary": "Calendar follow-up report", "examples": ["lc calendar --lookback-days 3"]},
             {"name": "proposals", "summary": "Proposal lifecycle", "examples": ["lc proposals list", "lc proposals prune --dry-run"]},
-            {"name": "sources", "summary": "External sources utilities", "examples": ["lc sources list", "lc sources validate --only jira", "lc sources show jira"]},
+            {"name": "sources", "summary": "External sources utilities", "examples": ["lc sources list --fields path,name,enabled", "lc sources validate --only jira", "lc sources show jira --raw"]},
             {"name": "schemas", "summary": "List available schemas", "examples": ["lc schemas"]},
             {"name": "policy", "summary": "Policy file access + lint", "examples": ["lc policy --show", "lc policy --lint", "lc policy --explain \"<text>\""]},
             {"name": "doctor", "summary": "Diagnostics", "examples": ["lc doctor"]},

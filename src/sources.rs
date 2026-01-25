@@ -164,10 +164,10 @@ pub fn list_sources(
     Ok((root, results))
 }
 
-pub fn show_source(target: &str, root: Option<PathBuf>) -> AppResult<SourceDetails> {
+pub fn show_source(target: &str, root: Option<PathBuf>, raw_mode: bool) -> AppResult<SourceDetails> {
     let resolved = resolve_source_path(target, root)?;
     let raw = read_source_raw(&resolved)?;
-    source_details_from_raw(&resolved, &raw)
+    source_details_from_raw(&resolved, &raw, !raw_mode, raw_mode)
 }
 
 pub fn external_source_schema() -> AppResult<serde_json::Value> {
@@ -439,7 +439,12 @@ fn source_descriptor_from_raw(path: &Path, raw: &SourceRaw) -> AppResult<SourceL
     })
 }
 
-fn source_details_from_raw(path: &Path, raw: &SourceRaw) -> AppResult<SourceDetails> {
+fn source_details_from_raw(
+    path: &Path,
+    raw: &SourceRaw,
+    validate: bool,
+    raw_mode: bool,
+) -> AppResult<SourceDetails> {
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
     let mut name = None;
@@ -448,10 +453,20 @@ fn source_details_from_raw(path: &Path, raw: &SourceRaw) -> AppResult<SourceDeta
     let mut command = None;
     let mut items = None;
     let raw_value = if let Some(value) = raw.value.as_ref() {
-        let (schema_errors, schema_warnings, detected_name) = validate_source_value(value)?;
-        errors.extend(schema_errors);
-        warnings.extend(schema_warnings);
-        name = detected_name;
+        if validate {
+            let (schema_errors, schema_warnings, detected_name) = validate_source_value(value)?;
+            errors.extend(schema_errors);
+            warnings.extend(schema_warnings);
+            name = detected_name;
+        } else {
+            warnings.push("validation skipped (--raw)".to_string());
+        }
+        if name.is_none() {
+            name = value
+                .get("name")
+                .and_then(|val| val.as_str())
+                .map(|val| val.to_string());
+        }
         source = value
             .get("source")
             .and_then(|val| val.as_str())
@@ -465,10 +480,17 @@ fn source_details_from_raw(path: &Path, raw: &SourceRaw) -> AppResult<SourceDeta
             .get("items")
             .and_then(|val| val.as_array())
             .map(|list| list.to_vec());
-        value.clone()
+        if raw_mode {
+            serde_json::Value::String(raw.raw.clone())
+        } else {
+            value.clone()
+        }
     } else {
         if let Some(parse_error) = raw.parse_error.as_deref() {
             errors.push(format!("parse error: {parse_error}"));
+        }
+        if raw_mode {
+            warnings.push("validation skipped (--raw)".to_string());
         }
         serde_json::Value::String(raw.raw.clone())
     };

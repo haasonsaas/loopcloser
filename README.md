@@ -424,7 +424,7 @@ Schema + example files are available in:
 List/inspect/validate sources:
 
 ```bash
-lc sources list
-lc sources show jira
+lc sources list --fields path,name,enabled
+lc sources show jira --raw
 lc sources validate --only jira --strict
 ```
