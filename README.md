@@ -245,7 +245,7 @@ Page metadata is returned in the envelope `page` object.
 ```bash
 lc loops --order updated-at
 lc proposals list --order created-at
-lc loops --fields source,title,url
+lc loops --fields source,title,url,itemId
 lc proposals list --fields id,summary,created_at
 ```
 

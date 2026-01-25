@@ -97,7 +97,7 @@ enum OutputFormat {
 
 #[derive(ValueEnum, Clone, Copy, Debug)]
 enum LoopsOrder {
-    #[value(alias = "updatedAt")]
+    #[value(alias = "updatedAt", alias = "updated_at")]
     UpdatedAt,
     Source,
     Title,
@@ -105,7 +105,7 @@ enum LoopsOrder {
 
 #[derive(ValueEnum, Clone, Copy, Debug)]
 enum ProposalsOrder {
-    #[value(alias = "createdAt")]
+    #[value(alias = "createdAt", alias = "created_at")]
     CreatedAt,
     Summary,
     Id,
@@ -876,7 +876,7 @@ fn cmd_loops(opts: LoopsOpts, started: Instant) -> AppResult<()> {
         started,
     );
 
-    let fields = parse_fields(&opts.fields, &["source", "title", "url", "meta"])?;
+    let fields = parse_fields(&opts.fields, &["source", "title", "url", "meta", "itemId", "item_id"])?;
     match mode {
         OutputMode::Text => {
             output_loops_text(&report);
@@ -1757,6 +1757,9 @@ fn project_loop_item(item: &LoopItem, fields: &[String]) -> serde_json::Value {
             }
             "meta" => {
                 map.insert("meta".to_string(), item.meta.clone());
+            }
+            "itemId" | "item_id" => {
+                map.insert("itemId".to_string(), json!(loop_item_id(item)));
             }
             _ => {}
         }
