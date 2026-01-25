@@ -38,7 +38,78 @@ pub fn parse_with_llm(text: &str) -> AppResult<CaptureDraft> {
     Ok(to_capture_draft(parsed))
 }
 
+pub fn provider_hint() -> String {
+    if let Ok(provider) = env::var("LC_LLM_PROVIDER") {
+        let value = provider.trim().to_lowercase();
+        if value.is_empty() || value == "auto" {
+            return auto_provider_name();
+        }
+        return value;
+    }
+    auto_provider_name()
+}
+
+fn auto_provider_name() -> String {
+    if let Ok(cmd) = env::var("LC_LLM_CMD") {
+        if !cmd.trim().is_empty() {
+            return "custom".to_string();
+        }
+    }
+    if command_exists("claude") {
+        return "claude".to_string();
+    }
+    if command_exists("codex") {
+        return "codex".to_string();
+    }
+    "none".to_string()
+}
+
 fn resolve_provider() -> AppResult<LlmProvider> {
+    if let Ok(provider) = env::var("LC_LLM_PROVIDER") {
+        let value = provider.trim().to_lowercase();
+        if value == "auto" || value.is_empty() {
+            return resolve_provider_auto();
+        }
+        if value == "custom" || value == "cmd" {
+            let cmd = env::var("LC_LLM_CMD").map_err(|_| {
+                AppError::external("llm_missing", "LC_LLM_CMD is required for LC_LLM_PROVIDER=custom.")
+            })?;
+            if cmd.trim().is_empty() {
+                return Err(AppError::external(
+                    "llm_missing",
+                    "LC_LLM_CMD is required for LC_LLM_PROVIDER=custom.",
+                ));
+            }
+            return Ok(LlmProvider::Custom(cmd));
+        }
+        if value == "claude" {
+            if command_exists("claude") {
+                return Ok(LlmProvider::Claude);
+            }
+            return Err(AppError::external(
+                "llm_missing",
+                "LC_LLM_PROVIDER=claude but claude CLI not found in PATH.",
+            ));
+        }
+        if value == "codex" {
+            if command_exists("codex") {
+                return Ok(LlmProvider::Codex);
+            }
+            return Err(AppError::external(
+                "llm_missing",
+                "LC_LLM_PROVIDER=codex but codex CLI not found in PATH.",
+            ));
+        }
+        return Err(AppError::external(
+            "llm_missing",
+            "LC_LLM_PROVIDER must be one of: auto, custom, claude, codex.",
+        ));
+    }
+
+    resolve_provider_auto()
+}
+
+fn resolve_provider_auto() -> AppResult<LlmProvider> {
     if let Ok(cmd) = env::var("LC_LLM_CMD") {
         if !cmd.trim().is_empty() {
             return Ok(LlmProvider::Custom(cmd));

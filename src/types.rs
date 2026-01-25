@@ -38,6 +38,7 @@ pub struct ProposalSummary {
     pub created_at: String,
     pub summary: String,
     pub path: String,
+    pub deep_link: String,
 }
 
 impl Proposal {

@@ -73,9 +73,14 @@ pub fn list_proposal_summaries() -> AppResult<Vec<ProposalSummary>> {
             created_at: proposal.created_at.clone(),
             summary: proposal.summary.clone(),
             path: path.to_string_lossy().to_string(),
+            deep_link: proposal_deep_link(&proposal.id),
         });
     }
     Ok(summaries)
+}
+
+pub fn proposal_deep_link(id: &str) -> String {
+    format!("loopcloser://proposal/{}", id)
 }
 
 pub fn delete_proposal(id: &str) -> AppResult<()> {

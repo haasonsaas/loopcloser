@@ -1,14 +1,16 @@
 use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
+use std::process::Command;
 
 use loopcloser::apply::{apply_proposal, ApplyOptions};
+use loopcloser::llm::provider_hint;
 use loopcloser::calendar::build_calendar_report;
 use loopcloser::capture::{capture_text, CaptureOptions};
 use loopcloser::errors::{AppError, AppResult};
 use loopcloser::loops::{build_loops, LoopsOptions};
-use loopcloser::policy::{ensure_policy_file, Policy};
+use loopcloser::policy::{ensure_policy_file, policy_path, Policy};
 use loopcloser::review::{build_review, ReviewOptions};
-use loopcloser::storage::{list_proposal_summaries, load_proposal, prune_proposals, save_proposal};
+use loopcloser::storage::{data_dir, list_proposal_summaries, load_proposal, prune_proposals, save_proposal};
 use loopcloser::things::{brief, nudge};
 use loopcloser::tui::{run_tui, TuiOptions};
 use loopcloser::types::{ApplyResult, CalendarReport, LoopReport, Proposal, ProposalSummary, PruneResult};
@@ -38,6 +40,10 @@ enum Commands {
     Calendar(CalendarOpts),
     /// Proposal lifecycle commands
     Proposals(ProposalsOpts),
+    /// Agent-friendly metadata and capabilities
+    AgentHelp(AgentHelpOpts),
+    /// System diagnostics
+    Doctor(DoctorOpts),
     /// Minimal TUI
     Tui(TuiOpts),
     /// Show policy path or contents
@@ -86,14 +92,18 @@ struct CaptureOpts {
 
 #[derive(Args, Clone)]
 struct ApplyOpts {
-    /// Proposal id
-    proposal_id: String,
+    /// Proposal id(s)
+    #[arg(value_name = "ID", required = true)]
+    proposal_ids: Vec<String>,
     /// Confirm dangerous changes (create, deadline, complete)
     #[arg(long)]
     confirm: bool,
     /// Preview changes without writing
     #[arg(long)]
     dry_run: bool,
+    /// Continue when one proposal fails
+    #[arg(long)]
+    continue_on_error: bool,
     /// Override policy file path
     #[arg(long)]
     policy: Option<PathBuf>,
@@ -249,6 +259,18 @@ struct PolicyOpts {
     output: OutputOpts,
 }
 
+#[derive(Args, Clone)]
+struct AgentHelpOpts {
+    #[command(flatten)]
+    output: OutputOpts,
+}
+
+#[derive(Args, Clone)]
+struct DoctorOpts {
+    #[command(flatten)]
+    output: OutputOpts,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum OutputMode {
     Json,
@@ -266,6 +288,8 @@ fn main() {
         Commands::Review(opts) => cmd_review(opts),
         Commands::Calendar(opts) => cmd_calendar(opts),
         Commands::Proposals(opts) => cmd_proposals(opts),
+        Commands::AgentHelp(opts) => cmd_agent_help(opts),
+        Commands::Doctor(opts) => cmd_doctor(opts),
         Commands::Tui(opts) => cmd_tui(opts),
         Commands::Policy(opts) => cmd_policy(opts),
     };
@@ -273,7 +297,7 @@ fn main() {
     if let Err(err) = result {
         let output = err.to_output(cmd_name);
         println!("{}", serde_json::to_string_pretty(&output).unwrap_or_else(|_| "{}".to_string()));
-        std::process::exit(1);
+        std::process::exit(err.exit_code());
     }
 }
 
@@ -333,16 +357,36 @@ fn cmd_capture(opts: CaptureOpts) -> AppResult<()> {
 
 fn cmd_apply(opts: ApplyOpts) -> AppResult<()> {
     let policy = Policy::load(opts.policy)?;
-    let proposal = load_proposal(&opts.proposal_id)?;
-    let result = apply_proposal(
-        &proposal,
-        ApplyOptions {
-            confirm: opts.confirm,
-            dry_run: opts.dry_run,
-        },
-        &policy,
-    )?;
-    output_json_or_text(&result, resolve_output(&opts.output));
+    let mut results = Vec::new();
+    for proposal_id in opts.proposal_ids {
+        match load_proposal(&proposal_id)
+            .and_then(|proposal| {
+                apply_proposal(
+                    &proposal,
+                    ApplyOptions {
+                        confirm: opts.confirm,
+                        dry_run: opts.dry_run,
+                    },
+                    &policy,
+                )
+            }) {
+            Ok(result) => results.push(serde_json::json!({ "proposalId": proposal_id, "result": result })),
+            Err(err) => {
+                if opts.continue_on_error {
+                    let error = err.to_output("apply");
+                    results.push(serde_json::json!({ "proposalId": proposal_id, "error": error }));
+                } else {
+                    return Err(err);
+                }
+            }
+        }
+    }
+    if resolve_output(&opts.output) == OutputMode::Text {
+        output_apply_text(&results);
+    } else {
+        let output = serde_json::json!({ "results": results });
+        output_json_or_text(&output, resolve_output(&opts.output));
+    }
     Ok(())
 }
 
@@ -511,6 +555,52 @@ fn cmd_policy(opts: PolicyOpts) -> AppResult<()> {
     Ok(())
 }
 
+fn cmd_agent_help(opts: AgentHelpOpts) -> AppResult<()> {
+    let payload = agent_help_payload();
+    output_json_or_text(&payload, resolve_output(&opts.output));
+    Ok(())
+}
+
+fn cmd_doctor(opts: DoctorOpts) -> AppResult<()> {
+    let policy = policy_path().ok();
+    let proposals = list_proposal_summaries().unwrap_or_default();
+    let things_cmd = std::env::var("LC_THINGS_CLI").unwrap_or_else(|_| "things-agent-cli".to_string());
+    let gh = command_info("gh", &["--version"]);
+    let things = command_info(&things_cmd, &["--version"]);
+    let claude = command_info("claude", &["--version"]);
+    let codex = command_info("codex", &["--version"]);
+
+    let output = json!({
+        "ok": true,
+        "version": env!("CARGO_PKG_VERSION"),
+        "dataDir": data_dir().ok(),
+        "policyPath": policy,
+        "proposalsCount": proposals.len(),
+        "llmProvider": provider_hint(),
+        "env": {
+            "LC_THINGS_CLI": std::env::var("LC_THINGS_CLI").ok(),
+            "LC_LLM_PROVIDER": std::env::var("LC_LLM_PROVIDER").ok(),
+            "LC_LLM_CMD": std::env::var("LC_LLM_CMD").ok(),
+            "LC_CALENDAR_CMD": std::env::var("LC_CALENDAR_CMD").ok(),
+            "LC_GH_CACHE_TTL_SECONDS": std::env::var("LC_GH_CACHE_TTL_SECONDS").ok(),
+            "LC_GH_NO_CACHE": std::env::var("LC_GH_NO_CACHE").ok()
+        },
+        "dependencies": {
+            "gh": gh,
+            "things": things,
+            "claude": claude,
+            "codex": codex
+        }
+    });
+
+    if resolve_output(&opts.output) == OutputMode::Text {
+        output_doctor_text(&output);
+    } else {
+        output_json_or_text(&output, resolve_output(&opts.output));
+    }
+    Ok(())
+}
+
 fn output_json_or_text<T: serde::Serialize>(value: &T, mode: OutputMode) {
     match mode {
         OutputMode::Json => {
@@ -592,6 +682,37 @@ fn output_review_text(report: &loopcloser::types::ReviewReport, stored: &[serde_
     }
     if !stored.is_empty() {
         println!("Stored proposals: {}", stored.len());
+    }
+}
+
+fn output_doctor_text(report: &serde_json::Value) {
+    println!("LoopCloser doctor");
+    if let Some(version) = report.get("version").and_then(|v| v.as_str()) {
+        println!("version: {}", version);
+    }
+    if let Some(dir) = report.get("dataDir") {
+        println!("dataDir: {}", dir);
+    }
+    if let Some(policy) = report.get("policyPath") {
+        println!("policyPath: {}", policy);
+    }
+    if let Some(count) = report.get("proposalsCount").and_then(|v| v.as_u64()) {
+        println!("proposals: {}", count);
+    }
+    if let Some(provider) = report.get("llmProvider").and_then(|v| v.as_str()) {
+        println!("llmProvider: {}", provider);
+    }
+}
+
+fn output_apply_text(results: &[serde_json::Value]) {
+    println!("Apply results: {}", results.len());
+    for item in results {
+        let id = item.get("proposalId").and_then(|v| v.as_str()).unwrap_or("");
+        if item.get("error").is_some() {
+            println!("- {} error", id);
+        } else {
+            println!("- {} ok", id);
+        }
     }
 }
 
@@ -689,6 +810,87 @@ fn output_brief_text(things_brief: &serde_json::Value, loops: &LoopReport, nudge
     }
 }
 
+fn agent_help_payload() -> serde_json::Value {
+    json!({
+        "name": "loopcloser",
+        "version": env!("CARGO_PKG_VERSION"),
+        "description": "Local loop-closing assistant with JSON-first CLI/TUI.",
+        "principles": [
+            "json-default-output",
+            "structured-errors",
+            "brief-commands",
+            "safe-guardrails",
+            "bulk-operations",
+            "self-contained-state",
+            "health-introspection"
+        ],
+        "commands": [
+            {"name": "capture", "summary": "Distill text into edits/tasks", "examples": ["lc capture \"<text>\" --llm --create"]},
+            {"name": "apply", "summary": "Apply proposal(s)", "examples": ["lc apply <proposal-id> --confirm", "lc apply <id1> <id2> --continue-on-error"]},
+            {"name": "loops", "summary": "Loop radar (GitHub/Things/Calendar)", "examples": ["lc loops --calendar"]},
+            {"name": "brief", "summary": "Things brief + loops + nudge", "examples": ["lc brief --calendar"]},
+            {"name": "review", "summary": "Weekly cleanup report", "examples": ["lc review --text"]},
+            {"name": "calendar", "summary": "Calendar follow-up report", "examples": ["lc calendar --lookback-days 3"]},
+            {"name": "proposals", "summary": "Proposal lifecycle", "examples": ["lc proposals list", "lc proposals prune --dry-run"]},
+            {"name": "doctor", "summary": "Diagnostics", "examples": ["lc doctor"]},
+            {"name": "agent-help", "summary": "Machine-readable help", "examples": ["lc agent-help"]},
+            {"name": "tui", "summary": "Minimal TUI", "examples": ["lc tui --calendar"]}
+        ],
+        "env": {
+            "LC_THINGS_CLI": "Override things-agent-cli path",
+            "LC_LLM_PROVIDER": "auto|custom|claude|codex",
+            "LC_LLM_CMD": "Custom LLM command",
+            "LC_CALENDAR_CMD": "Calendar JSON provider",
+            "LC_GH_CACHE_TTL_SECONDS": "GitHub cache TTL seconds",
+            "LC_GH_NO_CACHE": "Disable GitHub cache"
+        },
+        "defaults": {
+            "output": "json",
+            "safeWrites": true
+        }
+    })
+}
+
+fn command_info(cmd: &str, version_args: &[&str]) -> serde_json::Value {
+    let available = command_available(cmd);
+    let version = if available {
+        command_version(cmd, version_args).ok()
+    } else {
+        None
+    };
+    json!({
+        "available": available,
+        "version": version,
+        "command": cmd
+    })
+}
+
+fn command_available(cmd: &str) -> bool {
+    if cmd.contains('/') {
+        return std::path::Path::new(cmd).exists();
+    }
+    Command::new("sh")
+        .arg("-c")
+        .arg(format!("command -v {cmd} >/dev/null 2>&1"))
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+fn command_version(cmd: &str, args: &[&str]) -> AppResult<String> {
+    let output = Command::new(cmd).args(args).output();
+    let output = match output {
+        Ok(output) => output,
+        Err(_) => return Err(AppError::external("command_error", "Failed to execute command.")),
+    };
+    if !output.status.success() {
+        return Err(AppError::external("command_error", "Command failed."));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let line = stdout.lines().next().unwrap_or("").trim();
+    Ok(line.to_string())
+}
+
 fn command_name(command: &Commands) -> &'static str {
     match command {
         Commands::Capture(_) => "capture",
@@ -698,6 +900,8 @@ fn command_name(command: &Commands) -> &'static str {
         Commands::Review(_) => "review",
         Commands::Calendar(_) => "calendar",
         Commands::Proposals(_) => "proposals",
+        Commands::AgentHelp(_) => "agent-help",
+        Commands::Doctor(_) => "doctor",
         Commands::Tui(_) => "tui",
         Commands::Policy(_) => "policy",
     }

@@ -114,4 +114,14 @@ impl AppError {
             },
         }
     }
+
+    pub fn exit_code(&self) -> i32 {
+        match self {
+            AppError::Validation { .. } => 2,
+            AppError::External { .. } => 3,
+            AppError::Io(_) => 4,
+            AppError::Json(_) => 5,
+            AppError::Other(_) => 1,
+        }
+    }
 }

@@ -7,9 +7,10 @@ Local loop-closing assistant for your homelab. JSON-first CLI (`lc`) + minimal T
 LoopCloser is built for agents and automations:
 
 - JSON output by default for every command
-- structured error objects (machine-readable `error_code`, `field`, `expected`)
+- structured error objects (machine-readable `error_code`, `field`, `expected`) + typed exit codes
 - text output only when you explicitly pass `--text`
 - no writes without explicit `--apply` or `lc apply`
+- `lc agent-help` and `lc doctor` for machine-readable metadata and health checks
 
 ## Install
 
@@ -46,6 +47,7 @@ Apply a proposal (batch edits through `things-agent-cli`):
 
 ```bash
 lc apply <proposal-id>
+lc apply <id1> <id2> --continue-on-error
 ```
 
 Loop radar (GitHub + Things + optional calendar):
@@ -135,6 +137,8 @@ LoopCloser auto-detects LLM CLIs in this order:
 2. `claude` (Claude Code CLI)
 3. `codex` (OpenAI Codex CLI)
 
+You can override with `LC_LLM_PROVIDER=auto|custom|claude|codex`.
+
 Set `LC_LLM_CMD` to a command that accepts raw text on stdin and returns JSON:
 
 ```json
@@ -210,3 +214,9 @@ Calendar via `LC_CALENDAR_CMD` (optional):
 - meetings missing follow-up capture
 
 This is a tool you'll use in a terminal 5-20 times a day without resentment.
+Agent metadata + diagnostics:
+
+```bash
+lc agent-help
+lc doctor
+```
