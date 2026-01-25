@@ -24,6 +24,7 @@ pub struct GhPull {
     pub title: String,
     pub url: String,
     pub author: Option<GhUser>,
+    #[serde(rename = "headRepository")]
     pub repository: GhRepo,
     #[serde(rename = "updatedAt")]
     pub updated_at: String,
@@ -36,7 +37,6 @@ pub struct GhIssue {
     pub number: i64,
     pub title: String,
     pub url: String,
-    pub repository: GhRepo,
     #[serde(rename = "updatedAt")]
     pub updated_at: String,
 }
@@ -58,16 +58,18 @@ pub fn list_review_requests() -> AppResult<Vec<GhPull>> {
         let pulls: Vec<GhPull> = serde_json::from_str(&cached)?;
         return Ok(pulls);
     }
+    // NOTE: gh CLI flags vary by version. Prefer --search to be compatible.
+    // Equivalent to "review requested from me".
     let output = Command::new("gh")
         .args([
             "pr",
             "list",
-            "--review-requested",
-            "@me",
             "--state",
             "open",
+            "--search",
+            "review-requested:@me",
             "--json",
-            "number,title,url,author,repository,updatedAt,isDraft",
+            "number,title,url,author,headRepository,updatedAt,isDraft",
         ])
         .output();
     let output = match output {
@@ -104,7 +106,7 @@ pub fn list_assigned_issues() -> AppResult<Vec<GhIssue>> {
             "--state",
             "open",
             "--json",
-            "number,title,url,repository,updatedAt",
+            "number,title,url,updatedAt",
         ])
         .output();
     let output = match output {

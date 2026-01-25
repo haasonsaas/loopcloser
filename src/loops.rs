@@ -4,6 +4,22 @@ use crate::gh::{list_assigned_issues, list_review_requests};
 use crate::policy::Policy;
 use crate::things::{export_data, TaskRecord};
 use crate::types::{LoopItem, LoopReport};
+
+fn repo_from_github_url(url: &str) -> Option<String> {
+    // e.g. https://github.com/OWNER/REPO/issues/123
+    if !url.starts_with("https://github.com/") {
+        return None;
+    }
+    let rest = url.trim_start_matches("https://github.com/");
+    let mut parts = rest.split('/');
+    let owner = parts.next()?;
+    let repo = parts.next()?;
+    if owner.is_empty() || repo.is_empty() {
+        return None;
+    }
+    Some(format!("{}/{}", owner, repo))
+}
+
 use crate::util::now_rfc3339;
 use chrono::{DateTime, Local};
 use serde_json::json;
@@ -42,13 +58,18 @@ pub fn build_loops(_policy: &Policy, opts: LoopsOptions) -> AppResult<LoopReport
         let issues = list_assigned_issues()?;
         counts.insert("github_issues".to_string(), json!(issues.len()));
         for issue in issues {
+            let repo = repo_from_github_url(&issue.url);
+            let title = match &repo {
+                Some(r) => format!("{} ({})", issue.title, r),
+                None => issue.title.clone(),
+            };
             items.push(LoopItem {
                 source: "github/issue".to_string(),
-                title: format!("{} ({})", issue.title, issue.repository.name_with_owner),
+                title,
                 url: Some(issue.url.clone()),
                 meta: json!({
                     "number": issue.number,
-                    "repo": issue.repository.name_with_owner,
+                    "repo": repo,
                     "updatedAt": issue.updated_at
                 }),
             });
