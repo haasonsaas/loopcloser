@@ -421,9 +421,10 @@ Schema + example files are available in:
 - `schemas/external-source.schema.json`
 - `schemas/external-source.example.json`
 
-Validate sources:
+List/inspect/validate sources:
 
 ```bash
-lc sources validate
-lc sources validate --path ./sources.d --strict
+lc sources list
+lc sources show jira
+lc sources validate --only jira --strict
 ```
