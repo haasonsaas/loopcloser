@@ -1,0 +1,41 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "LoopCloser External Source",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "name": {"type": "string"},
+    "source": {"type": "string"},
+    "enabled": {"type": "boolean"},
+    "command": {"type": "string"},
+    "items": {
+      "type": "array",
+      "items": {
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": true,
+            "properties": {
+              "source": {"type": "string"},
+              "title": {"type": "string"},
+              "url": {"type": ["string", "null"]},
+              "meta": {"type": "object"}
+            },
+            "required": ["source", "title", "meta"]
+          },
+          {
+            "type": "object",
+            "additionalProperties": true,
+            "properties": {
+              "title": {"type": "string"},
+              "url": {"type": ["string", "null"]},
+              "meta": {"type": "object"}
+            },
+            "required": ["title"]
+          }
+        ]
+      }
+    }
+  },
+  "required": ["name"]
+}

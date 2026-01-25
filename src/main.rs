@@ -1466,7 +1466,11 @@ fn cmd_proposals_prune(opts: ProposalsPruneOpts, started: Instant) -> AppResult<
 
 fn cmd_schemas(opts: SchemasOpts, started: Instant) -> AppResult<()> {
     trace_request("schemas", opts.output.trace_id.as_deref(), &json!({}));
-    let names = schema_names();
+    let mut names = schema_names();
+    if schema_for_name("external-source").is_none() {
+        names.push("external-source".to_string());
+    }
+    names.sort();
     let output = json!({ "schemas": names });
     let warnings: Vec<String> = Vec::new();
     let meta = build_meta(
@@ -1493,6 +1497,13 @@ fn cmd_schemas(opts: SchemasOpts, started: Instant) -> AppResult<()> {
         output_json_or_text(&meta, &output, mode);
     }
     Ok(())
+}
+
+fn external_source_schema() -> AppResult<serde_json::Value> {
+    let contents = include_str!("../schemas/external-source.schema.json");
+    let schema: serde_json::Value =
+        serde_json::from_str(contents).map_err(|err| AppError::validation("schema_parse", &format!("Invalid external source schema: {err}")))?;
+    Ok(schema)
 }
 
 fn cmd_tui(opts: TuiOpts) -> AppResult<()> {
@@ -3863,6 +3874,9 @@ fn write_schema_latest(payload: &serde_json::Value) -> AppResult<PathBuf> {
 }
 
 fn schema_for_name(name: &str) -> Option<serde_json::Value> {
+    if name == "external-source" {
+        return external_source_schema().ok();
+    }
     let schemas = agent_help_schema();
     schemas.get("schemas")?.get(name).cloned()
 }
@@ -4120,5 +4134,11 @@ mod tests {
         let names = schema_names();
         assert!(names.contains(&"loops.stream".to_string()));
         assert!(names.contains(&"proposals.list.stream".to_string()));
+    }
+
+    #[test]
+    fn schema_for_external_source_loads() {
+        let schema = schema_for_name("external-source").expect("external source schema");
+        assert_eq!(schema.get("title").and_then(|v| v.as_str()), Some("LoopCloser External Source"));
     }
 }

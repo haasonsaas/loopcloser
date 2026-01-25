@@ -415,3 +415,8 @@ Example file:
 ```
 
 Command output should be a JSON array of `LoopItem` objects or `{ \"items\": [...] }`.
+
+Schema + example files are available in:
+
+- `schemas/external-source.schema.json`
+- `schemas/external-source.example.json`

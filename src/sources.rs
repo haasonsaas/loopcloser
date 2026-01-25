@@ -90,7 +90,7 @@ fn load_source_file(path: &Path, result: &mut ExternalSourcesResult) -> AppResul
     result.total += count;
     result
         .counts
-        .insert(name.clone(), serde_json::Value::Number(count.into()));
+        .insert(name.clone(), serde_json::Value::Number(serde_json::Number::from(count as u64)));
     result.items.extend(items);
     Ok(())
 }
@@ -128,6 +128,11 @@ fn load_items_from_command(command: &str) -> AppResult<Vec<LoopItem>> {
                 items.push(loop_item);
             }
         }
+    } else {
+        return Err(AppError::validation(
+            "source_parse",
+            "Command output 'items' must be an array.",
+        ));
     }
     Ok(items)
 }

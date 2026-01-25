@@ -1,0 +1,13 @@
+{
+  "name": "jira",
+  "source": "external/jira",
+  "enabled": true,
+  "command": "jira issues --json",
+  "items": [
+    {
+      "title": "Static follow-up",
+      "url": "https://jira.example.com/browse/PROJ-123",
+      "meta": {"priority": "p1", "owner": "me"}
+    }
+  ]
+}
