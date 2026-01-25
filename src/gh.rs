@@ -1,4 +1,5 @@
 use crate::errors::{AppError, AppResult};
+use chrono::{DateTime, Utc};
 use crate::storage::data_dir;
 use once_cell::sync::Lazy;
 use serde::Deserialize;
@@ -68,6 +69,8 @@ pub struct CacheStatus {
     pub hit: bool,
     pub age_seconds: Option<u64>,
     pub ttl_seconds: Option<u64>,
+    pub stale: Option<bool>,
+    pub last_updated_at: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -97,6 +100,8 @@ pub fn list_review_requests() -> AppResult<CacheResult<Vec<GhPull>>> {
                 hit: true,
                 age_seconds: Some(cached.age_seconds),
                 ttl_seconds: Some(cached.ttl_seconds),
+                stale: Some(cached.stale),
+                last_updated_at: cached.last_updated_at.clone(),
             },
         });
     }
@@ -135,6 +140,8 @@ pub fn list_review_requests() -> AppResult<CacheResult<Vec<GhPull>>> {
             hit: false,
             age_seconds: None,
             ttl_seconds,
+            stale: None,
+            last_updated_at: None,
         },
     })
 }
@@ -149,6 +156,8 @@ pub fn list_assigned_issues() -> AppResult<CacheResult<Vec<GhIssue>>> {
                 hit: true,
                 age_seconds: Some(cached.age_seconds),
                 ttl_seconds: Some(cached.ttl_seconds),
+                stale: Some(cached.stale),
+                last_updated_at: cached.last_updated_at.clone(),
             },
         });
     }
@@ -187,6 +196,8 @@ pub fn list_assigned_issues() -> AppResult<CacheResult<Vec<GhIssue>>> {
             hit: false,
             age_seconds: None,
             ttl_seconds,
+            stale: None,
+            last_updated_at: None,
         },
     })
 }
@@ -281,6 +292,8 @@ struct CacheEntry {
     value: String,
     age_seconds: u64,
     ttl_seconds: u64,
+    stale: bool,
+    last_updated_at: Option<String>,
 }
 
 fn read_cache(key: &str) -> AppResult<Option<String>> {
@@ -318,7 +331,10 @@ fn read_cache_with_meta(key: &str) -> AppResult<Option<CacheEntry>> {
         .and_then(|value| SystemTime::now().duration_since(value).ok())
         .map(|duration| duration.as_secs())
         .unwrap_or(0);
-    if age_seconds > ttl.as_secs() {
+    let stale = age_seconds > ttl.as_secs();
+    let last_updated_at = modified
+        .map(|time| DateTime::<Utc>::from(time).to_rfc3339());
+    if stale {
         return Ok(None);
     }
     let cached = std::fs::read_to_string(&path)?;
@@ -326,6 +342,8 @@ fn read_cache_with_meta(key: &str) -> AppResult<Option<CacheEntry>> {
         value: cached,
         age_seconds,
         ttl_seconds: ttl.as_secs(),
+        stale,
+        last_updated_at,
     }))
 }
 

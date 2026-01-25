@@ -7,6 +7,7 @@ pub mod llm;
 pub mod loops;
 pub mod policy;
 pub mod review;
+pub mod sources;
 pub mod storage;
 pub mod things;
 pub mod tui;

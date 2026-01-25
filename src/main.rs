@@ -1,5 +1,6 @@
 #![recursion_limit = "256"]
 
+use base64::Engine;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use chrono::{DateTime, FixedOffset, Local};
 use std::collections::HashSet;
@@ -30,6 +31,7 @@ use loopcloser::things::{brief, nudge};
 use loopcloser::tui::{run_tui, TuiOptions};
 use loopcloser::types::{ApplyResult, CalendarReport, LoopItem, LoopReport, Proposal, ProposalSummary, PruneResult};
 use loopcloser::util::read_stdin;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 #[derive(Parser)]
@@ -89,6 +91,9 @@ struct OutputOpts {
     /// Schema name override for --output-schema
     #[arg(long, value_name = "NAME")]
     schema_name: Option<String>,
+    /// Schema variant for --output-schema (default|stream)
+    #[arg(long, value_enum)]
+    schema_variant: Option<SchemaVariant>,
     /// Emit streaming JSON envelopes (start/item/done)
     #[arg(long)]
     json_stream: bool,
@@ -106,6 +111,12 @@ enum OutputFormat {
     Text,
     Tsv,
     Jsonl,
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug)]
+enum SchemaVariant {
+    Default,
+    Stream,
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug)]
@@ -391,6 +402,9 @@ struct PolicyOpts {
     /// Lint policy file (JSON output with warnings)
     #[arg(long)]
     lint: bool,
+    /// Explain which rules match the provided text or JSON input
+    #[arg(long, value_name = "TEXT|JSON")]
+    explain: Option<String>,
     /// Override policy file path
     #[arg(long)]
     policy: Option<PathBuf>,
@@ -464,6 +478,10 @@ struct PageInfo {
     cursor: Option<String>,
     next_cursor: Option<String>,
     has_more: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cursor_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_cursor_type: Option<String>,
 }
 
 fn main() {
@@ -476,6 +494,7 @@ fn main() {
     let output_last_message = output_last_message_from_command(&cli.command);
     let output_schema = output_schema_from_command(&cli.command);
     let schema_name = schema_name_from_command(&cli.command);
+    let schema_variant = schema_variant_from_command(&cli.command);
     let dry_run = dry_run_from_command(&cli.command);
 
     log_event(
@@ -490,6 +509,10 @@ fn main() {
         let schema = if let Some(name) = schema_name.as_deref() {
             schema_for_name(name).ok_or_else(|| {
                 AppError::validation_field("schema_not_found", "No schema for name.", "schema-name")
+            })
+        } else if let Some(variant) = schema_variant {
+            schema_for_variant(&cli.command, variant).ok_or_else(|| {
+                AppError::validation_field("schema_not_found", "No schema for variant.", "schema-variant")
             })
         } else {
             schema_for_command(&cli.command).ok_or_else(|| {
@@ -710,7 +733,7 @@ fn cmd_capture(opts: CaptureOpts, started: Instant) -> AppResult<()> {
         });
         let fields = parse_fields(&opts.fields, &["proposal", "path", "applied"])?;
         if let Some(fields) = fields.as_deref() {
-            result = project_object(&result, fields);
+            result = project_value_fields(&result, fields);
         }
         let meta = build_meta(
             "capture",
@@ -744,7 +767,7 @@ fn cmd_capture(opts: CaptureOpts, started: Instant) -> AppResult<()> {
         });
         let fields = parse_fields(&opts.fields, &["proposal", "path", "applied"])?;
         if let Some(fields) = fields.as_deref() {
-            result = project_object(&result, fields);
+            result = project_value_fields(&result, fields);
         }
         let meta = build_meta(
             "capture",
@@ -870,7 +893,7 @@ fn cmd_apply(opts: ApplyOpts, started: Instant) -> AppResult<()> {
     let mut output = serde_json::json!({ "results": results });
     let fields = parse_fields(&opts.fields, &["results"])?;
     if let Some(fields) = fields.as_deref() {
-        output = project_object(&output, fields);
+        output = project_value_fields(&output, fields);
     }
     let meta = build_meta(
         "apply",
@@ -931,7 +954,7 @@ fn cmd_loops(opts: LoopsOpts, started: Instant) -> AppResult<()> {
         );
     }
     let policy = Policy::load(opts.policy)?;
-    let (report, cache_status) = build_loops(
+    let (report, cache_status, loop_warnings) = build_loops(
         &policy,
         LoopsOptions {
             include_gh: !opts.no_gh,
@@ -943,6 +966,7 @@ fn cmd_loops(opts: LoopsOpts, started: Instant) -> AppResult<()> {
     )?;
 
     let mut warnings = Vec::new();
+    warnings.extend(loop_warnings);
     let LoopReport {
         generated_at,
         items: report_items,
@@ -960,7 +984,8 @@ fn cmd_loops(opts: LoopsOpts, started: Instant) -> AppResult<()> {
         items = filtered;
         warnings.extend(warn);
     }
-    sort_loops(&mut items, opts.order.unwrap_or(LoopsOrder::UpdatedAt));
+    let order = opts.order.unwrap_or(LoopsOrder::UpdatedAt);
+    sort_loops(&mut items, order);
     if let Some(max_items) = opts.max_items {
         if items.len() > max_items {
             items.truncate(max_items);
@@ -974,6 +999,8 @@ fn cmd_loops(opts: LoopsOpts, started: Instant) -> AppResult<()> {
     let mut github = serde_json::Map::new();
     let mut max_age_seconds: Option<u64> = None;
     let mut max_ttl_seconds: Option<u64> = None;
+    let mut oldest_last_updated: Option<String> = None;
+    let mut any_stale = false;
 
     if let Some(status) = cache_status.github_review_requests {
         if let Some(age) = status.age_seconds {
@@ -982,12 +1009,23 @@ fn cmd_loops(opts: LoopsOpts, started: Instant) -> AppResult<()> {
         if let Some(ttl) = status.ttl_seconds {
             max_ttl_seconds = Some(max_ttl_seconds.map_or(ttl, |current| current.max(ttl)));
         }
+        if let Some(stale) = status.stale {
+            any_stale = any_stale || stale;
+        }
+        if let Some(updated) = status.last_updated_at.as_ref() {
+            oldest_last_updated = match oldest_last_updated.take() {
+                Some(existing) => Some(if updated < &existing { updated.clone() } else { existing }),
+                None => Some(updated.clone()),
+            };
+        }
         github.insert(
             "reviewRequests".to_string(),
             json!({
                 "hit": status.hit,
                 "ageSeconds": status.age_seconds,
-                "ttlSeconds": status.ttl_seconds
+                "ttlSeconds": status.ttl_seconds,
+                "stale": status.stale,
+                "lastUpdatedAt": status.last_updated_at
             }),
         );
     }
@@ -998,19 +1036,31 @@ fn cmd_loops(opts: LoopsOpts, started: Instant) -> AppResult<()> {
         if let Some(ttl) = status.ttl_seconds {
             max_ttl_seconds = Some(max_ttl_seconds.map_or(ttl, |current| current.max(ttl)));
         }
+        if let Some(stale) = status.stale {
+            any_stale = any_stale || stale;
+        }
+        if let Some(updated) = status.last_updated_at.as_ref() {
+            oldest_last_updated = match oldest_last_updated.take() {
+                Some(existing) => Some(if updated < &existing { updated.clone() } else { existing }),
+                None => Some(updated.clone()),
+            };
+        }
         github.insert(
             "assignedIssues".to_string(),
             json!({
                 "hit": status.hit,
                 "ageSeconds": status.age_seconds,
-                "ttlSeconds": status.ttl_seconds
+                "ttlSeconds": status.ttl_seconds,
+                "stale": status.stale,
+                "lastUpdatedAt": status.last_updated_at
             }),
         );
     }
     if !github.is_empty() {
         sources.insert("github".to_string(), serde_json::Value::Object(github));
     }
-    if !sources.is_empty() {
+    let has_sources = !sources.is_empty();
+    if has_sources {
         cache["sources"] = serde_json::Value::Object(sources);
     }
     if let Some(age) = max_age_seconds {
@@ -1019,7 +1069,21 @@ fn cmd_loops(opts: LoopsOpts, started: Instant) -> AppResult<()> {
     if let Some(ttl) = max_ttl_seconds {
         cache["ttlSeconds"] = json!(ttl);
     }
-    let (paged, page) = paginate(items, opts.limit, opts.cursor.clone())?;
+    if has_sources {
+        cache["stale"] = json!(any_stale);
+    }
+    if let Some(updated) = oldest_last_updated {
+        cache["lastUpdatedAt"] = json!(updated);
+    }
+    let (paged, page, page_warnings) = paginate_by_id(
+        items,
+        opts.limit,
+        opts.cursor.clone(),
+        "loops",
+        loops_order_key(order),
+        loop_item_id,
+    )?;
+    warnings.extend(page_warnings);
 
     let report = LoopReport {
         generated_at: generated_at.clone(),
@@ -1098,7 +1162,7 @@ fn cmd_brief(opts: BriefOpts, started: Instant) -> AppResult<()> {
     let policy = Policy::load(opts.policy)?;
     let things_brief = brief()?;
     let things_nudge = nudge()?;
-    let (report, _cache_status) = build_loops(
+    let (report, _cache_status, loop_warnings) = build_loops(
         &policy,
         LoopsOptions {
             include_gh: true,
@@ -1109,7 +1173,7 @@ fn cmd_brief(opts: BriefOpts, started: Instant) -> AppResult<()> {
         },
     )?;
 
-    let warnings: Vec<String> = Vec::new();
+    let warnings: Vec<String> = loop_warnings;
     let meta = build_meta(
         "brief",
         false,
@@ -1135,7 +1199,7 @@ fn cmd_brief(opts: BriefOpts, started: Instant) -> AppResult<()> {
         });
         let fields = parse_fields(&opts.fields, &["thingsBrief", "loops", "nudge"])?;
         if let Some(fields) = fields.as_deref() {
-            output = project_object(&output, fields);
+            output = project_value_fields(&output, fields);
         }
         output_json_or_text(&meta, &output, mode);
     }
@@ -1150,7 +1214,8 @@ fn cmd_review(opts: ReviewOpts, started: Instant) -> AppResult<()> {
             "staleDays": opts.stale_days,
             "waitingDays": opts.waiting_days,
             "policy": opts.policy.clone(),
-            "fields": opts.fields.clone()
+            "fields": opts.fields.clone(),
+            "jsonStream": opts.output.json_stream
         }),
     );
     let mode = resolve_output(&opts.output);
@@ -1182,14 +1247,18 @@ fn cmd_review(opts: ReviewOpts, started: Instant) -> AppResult<()> {
         started,
     );
 
-    if mode == OutputMode::Json || mode == OutputMode::Jsonl || mode == OutputMode::JsonStream {
+    if mode == OutputMode::JsonStream {
+        output_json_stream_review(&meta, &report_with_ids, &stored);
+        return Ok(());
+    }
+    if mode == OutputMode::Json || mode == OutputMode::Jsonl {
         let mut output = serde_json::json!({
             "report": report_with_ids,
             "storedProposals": stored
         });
         let fields = parse_fields(&opts.fields, &["report", "storedProposals"])?;
         if let Some(fields) = fields.as_deref() {
-            output = project_object(&output, fields);
+            output = project_value_fields(&output, fields);
         }
         output_json_or_text(&meta, &output, mode);
     } else {
@@ -1207,7 +1276,8 @@ fn cmd_calendar(opts: CalendarOpts, started: Instant) -> AppResult<()> {
         &json!({
             "lookbackDays": opts.lookback_days,
             "dryRun": opts.dry_run,
-            "fields": opts.fields.clone()
+            "fields": opts.fields.clone(),
+            "jsonStream": opts.output.json_stream
         }),
     );
     let mode = resolve_output(&opts.output);
@@ -1223,6 +1293,10 @@ fn cmd_calendar(opts: CalendarOpts, started: Instant) -> AppResult<()> {
         None,
         started,
     );
+    if mode == OutputMode::JsonStream {
+        output_json_stream_calendar(&meta, &report);
+        return Ok(());
+    }
     if mode == OutputMode::Text || mode == OutputMode::Tsv {
         output_calendar_text(&report, opts.dry_run);
         log_end(&meta);
@@ -1230,7 +1304,7 @@ fn cmd_calendar(opts: CalendarOpts, started: Instant) -> AppResult<()> {
         let mut output = serde_json::json!({ "report": report });
         let fields = parse_fields(&opts.fields, &["report"])?;
         if let Some(fields) = fields.as_deref() {
-            output = project_object(&output, fields);
+            output = project_value_fields(&output, fields);
         }
         output_json_or_text(&meta, &output, mode);
     }
@@ -1260,7 +1334,8 @@ fn cmd_proposals_list(opts: ProposalsListOpts, started: Instant) -> AppResult<()
     );
     let mode = resolve_output(&opts.output);
     let mut summaries = list_proposal_summaries()?;
-    sort_proposals(&mut summaries, opts.order.unwrap_or(ProposalsOrder::CreatedAt));
+    let order = opts.order.unwrap_or(ProposalsOrder::CreatedAt);
+    sort_proposals(&mut summaries, order);
     let mut warnings = Vec::new();
     if let Some(since) = parse_since(&opts.since)? {
         summaries = summaries
@@ -1278,7 +1353,15 @@ fn cmd_proposals_list(opts: ProposalsListOpts, started: Instant) -> AppResult<()
             .collect();
     }
 
-    let (paged, page) = paginate(summaries, opts.limit, opts.cursor.clone())?;
+    let (paged, page, page_warnings) = paginate_by_id(
+        summaries,
+        opts.limit,
+        opts.cursor.clone(),
+        "proposals.list",
+        proposals_order_key(order),
+        |item| item.id.clone(),
+    )?;
+    warnings.extend(page_warnings);
     let total = page.total;
 
     let meta = build_meta(
@@ -1433,6 +1516,7 @@ fn cmd_policy(opts: PolicyOpts, started: Instant) -> AppResult<()> {
         &json!({
             "show": opts.show,
             "lint": opts.lint,
+            "explain": opts.explain.clone(),
             "policy": opts.policy.clone()
         }),
     );
@@ -1467,6 +1551,69 @@ fn cmd_policy(opts: PolicyOpts, started: Instant) -> AppResult<()> {
                 println!("lint warnings:");
                 for warning in &warnings {
                     println!("- {}", warning);
+                }
+            }
+            log_end(&meta);
+        }
+        return Ok(());
+    }
+
+    if let Some(raw_input) = opts.explain.clone() {
+        let raw = if raw_input.trim() == "-" {
+            read_stdin().map_err(|err| AppError::Other(err.into()))?
+        } else {
+            raw_input
+        };
+        let input = parse_policy_explain_input(&raw)?;
+        let matches = policy.explain_capture_rules(&input.text, input.title.as_deref());
+        let output = json!({
+            "path": path,
+            "input": {
+                "text": input.text,
+                "title": input.title
+            },
+            "matches": matches
+        });
+        let warnings: Vec<String> = Vec::new();
+        let meta = build_meta(
+            "policy",
+            false,
+            &opts.output,
+            &warnings,
+            None,
+            None,
+            None,
+            started,
+        );
+        if mode == OutputMode::Json || mode == OutputMode::Jsonl || mode == OutputMode::JsonStream {
+            output_json_or_text(&meta, &output, mode);
+        } else {
+            println!("policy: {}", path.display());
+            println!("matches: {}", output.get("matches").and_then(|v| v.as_array()).map(|v| v.len()).unwrap_or(0));
+            if let Some(list) = output.get("matches").and_then(|v| v.as_array()) {
+                for item in list {
+                    let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("rule");
+                    let tags = item
+                        .get("addTags")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        })
+                        .unwrap_or_default();
+                    let matched_on = item
+                        .get("matchedOn")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        })
+                        .unwrap_or_default();
+                    println!("- {} ({}) [{}]", name, matched_on, tags);
                 }
             }
             log_end(&meta);
@@ -1570,7 +1717,7 @@ fn cmd_doctor(opts: DoctorOpts, started: Instant) -> AppResult<()> {
     trace_request(
         "doctor",
         opts.output.trace_id.as_deref(),
-        &json!({ "fields": opts.fields.clone() }),
+        &json!({ "fields": opts.fields.clone(), "jsonStream": opts.output.json_stream }),
     );
     let policy = policy_path().ok();
     let proposals = list_proposal_summaries().unwrap_or_default();
@@ -1631,10 +1778,14 @@ fn cmd_doctor(opts: DoctorOpts, started: Instant) -> AppResult<()> {
         ],
     )?;
     if let Some(fields) = fields.as_deref() {
-        output = project_object(&output, fields);
+        output = project_value_fields(&output, fields);
     }
 
     let mode = resolve_output(&opts.output);
+    if mode == OutputMode::JsonStream {
+        output_json_stream_doctor(&meta, &output);
+        return Ok(());
+    }
     if mode == OutputMode::Jsonl {
         let mut items = Vec::new();
         items.push(json!({
@@ -1741,7 +1892,7 @@ fn cmd_config(opts: ConfigOpts, started: Instant) -> AppResult<()> {
             ],
         )?;
         if let Some(fields) = fields.as_deref() {
-            projected = project_object(&projected, fields);
+            projected = project_value_fields(&projected, fields);
         }
         output_json_or_text(&meta, &projected, resolve_output(&opts.output));
     }
@@ -1921,19 +2072,51 @@ fn output_apply_from_value(value: &serde_json::Value) {
     }
 }
 
-fn project_object(value: &serde_json::Value, fields: &[String]) -> serde_json::Value {
+#[derive(Debug, Clone)]
+struct FieldSpec {
+    alias: String,
+    path: Vec<String>,
+}
+
+fn project_value_fields(value: &serde_json::Value, fields: &[FieldSpec]) -> serde_json::Value {
     let mut map = serde_json::Map::new();
-    if let Some(obj) = value.as_object() {
-        for field in fields {
-            if let Some(val) = obj.get(field) {
-                map.insert(field.clone(), val.clone());
-            }
+    for spec in fields {
+        if let Some(val) = extract_path_value(value, &spec.path) {
+            map.insert(spec.alias.clone(), val);
         }
     }
     serde_json::Value::Object(map)
 }
 
-fn parse_fields(fields: &Option<String>, allowed: &[&str]) -> AppResult<Option<Vec<String>>> {
+fn extract_path_value(value: &serde_json::Value, path: &[String]) -> Option<serde_json::Value> {
+    if path.is_empty() {
+        return Some(value.clone());
+    }
+    match value {
+        serde_json::Value::Object(map) => {
+            let head = map.get(&path[0])?;
+            extract_path_value(head, &path[1..])
+        }
+        serde_json::Value::Array(items) => {
+            if path.is_empty() {
+                return Some(serde_json::Value::Array(items.clone()));
+            }
+            let mut out = Vec::new();
+            for item in items {
+                if let Some(val) = extract_path_value(item, path) {
+                    out.push(val);
+                }
+            }
+            Some(serde_json::Value::Array(out))
+        }
+        _ => None,
+    }
+}
+
+fn parse_fields(
+    fields: &Option<String>,
+    allowed: &[&str],
+) -> AppResult<Option<Vec<FieldSpec>>> {
     let raw = match fields {
         Some(value) if !value.trim().is_empty() => value,
         _ => return Ok(None),
@@ -1941,23 +2124,92 @@ fn parse_fields(fields: &Option<String>, allowed: &[&str]) -> AppResult<Option<V
     let allowed_set: HashSet<&str> = allowed.iter().copied().collect();
     let mut parsed = Vec::new();
     for part in raw.split(',') {
-        let field = part.trim();
-        if field.is_empty() {
+        let token = part.trim();
+        if token.is_empty() {
             continue;
         }
-        if !allowed_set.contains(field) {
+        let (alias_opt, path_raw) = if let Some((left, right)) = token.split_once(':') {
+            (Some(left.trim()), right.trim())
+        } else if let Some((left, right)) = token.split_once('=') {
+            (Some(left.trim()), right.trim())
+        } else {
+            (None, token)
+        };
+        if path_raw.is_empty() {
             return Err(AppError::validation_field(
                 "invalid_field",
-                &format!("Unsupported field: {}", field),
+                "Field path cannot be empty.",
                 "fields",
             ));
         }
-        parsed.push(field.to_string());
+        let path_parts: Vec<String> = path_raw
+            .split('.')
+            .filter(|part| !part.trim().is_empty())
+            .map(|part| part.trim().to_string())
+            .collect();
+        if path_parts.is_empty() {
+            continue;
+        }
+        let root = path_parts[0].as_str();
+        if !allowed_set.contains(root) {
+            return Err(AppError::validation_field(
+                "invalid_field",
+                &format!("Unsupported field: {}", root),
+                "fields",
+            ));
+        }
+        let alias = if let Some(alias) = alias_opt {
+            if alias.is_empty() {
+                return Err(AppError::validation_field(
+                    "invalid_field",
+                    "Alias cannot be empty.",
+                    "fields",
+                ));
+            }
+            alias.to_string()
+        } else if path_parts.len() == 1 {
+            path_parts[0].clone()
+        } else {
+            path_parts.join(".")
+        };
+        parsed.push(FieldSpec {
+            alias,
+            path: path_parts,
+        });
     }
     if parsed.is_empty() {
         return Ok(None);
     }
     Ok(Some(parsed))
+}
+
+#[derive(Debug, Deserialize)]
+struct PolicyExplainInput {
+    text: Option<String>,
+    title: Option<String>,
+}
+
+struct PolicyExplainInputNormalized {
+    text: String,
+    title: Option<String>,
+}
+
+fn parse_policy_explain_input(raw: &str) -> AppResult<PolicyExplainInputNormalized> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{') {
+        let input: PolicyExplainInput = serde_json::from_str(trimmed).map_err(|err| {
+            AppError::validation("policy_explain", &format!("Invalid JSON: {err}"))
+        })?;
+        let text = input.text.unwrap_or_default();
+        return Ok(PolicyExplainInputNormalized {
+            text,
+            title: input.title,
+        });
+    }
+    Ok(PolicyExplainInputNormalized {
+        text: trimmed.to_string(),
+        title: None,
+    })
 }
 
 fn sort_loops(items: &mut Vec<LoopItem>, order: LoopsOrder) {
@@ -1990,6 +2242,14 @@ fn sort_loops(items: &mut Vec<LoopItem>, order: LoopsOrder) {
     }
 }
 
+fn loops_order_key(order: LoopsOrder) -> &'static str {
+    match order {
+        LoopsOrder::UpdatedAt => "updatedAt",
+        LoopsOrder::Source => "source",
+        LoopsOrder::Title => "title",
+    }
+}
+
 fn sort_proposals(items: &mut Vec<ProposalSummary>, order: ProposalsOrder) {
     match order {
         ProposalsOrder::CreatedAt => {
@@ -2013,54 +2273,35 @@ fn sort_proposals(items: &mut Vec<ProposalSummary>, order: ProposalsOrder) {
     }
 }
 
-fn project_loop_item(item: &LoopItem, fields: &[String]) -> serde_json::Value {
+fn proposals_order_key(order: ProposalsOrder) -> &'static str {
+    match order {
+        ProposalsOrder::CreatedAt => "createdAt",
+        ProposalsOrder::Summary => "summary",
+        ProposalsOrder::Id => "id",
+    }
+}
+
+fn project_loop_item(item: &LoopItem, fields: &[FieldSpec]) -> serde_json::Value {
     let mut map = serde_json::Map::new();
-    for field in fields {
-        match field.as_str() {
-            "source" => {
-                map.insert("source".to_string(), json!(item.source));
-            }
-            "title" => {
-                map.insert("title".to_string(), json!(item.title));
-            }
-            "url" => {
-                map.insert("url".to_string(), json!(item.url));
-            }
-            "meta" => {
-                map.insert("meta".to_string(), item.meta.clone());
-            }
-            "itemId" | "item_id" => {
-                map.insert("itemId".to_string(), json!(loop_item_id(item)));
-            }
-            _ => {}
+    let base = serde_json::to_value(item).unwrap_or_else(|_| json!(null));
+    for spec in fields {
+        if spec.path.len() == 1 && (spec.path[0] == "itemId" || spec.path[0] == "item_id") {
+            map.insert(spec.alias.clone(), json!(loop_item_id(item)));
+            continue;
+        }
+        if let Some(val) = extract_path_value(&base, &spec.path) {
+            map.insert(spec.alias.clone(), val);
         }
     }
     serde_json::Value::Object(map)
 }
 
-fn project_proposal_summary(item: &ProposalSummary, fields: &[String]) -> serde_json::Value {
+fn project_proposal_summary(item: &ProposalSummary, fields: &[FieldSpec]) -> serde_json::Value {
     let mut map = serde_json::Map::new();
-    for field in fields {
-        match field.as_str() {
-            "id" => {
-                map.insert("id".to_string(), json!(item.id));
-            }
-            "kind" => {
-                map.insert("kind".to_string(), json!(item.kind.as_str()));
-            }
-            "created_at" => {
-                map.insert("created_at".to_string(), json!(item.created_at));
-            }
-            "summary" => {
-                map.insert("summary".to_string(), json!(item.summary));
-            }
-            "path" => {
-                map.insert("path".to_string(), json!(item.path));
-            }
-            "deep_link" => {
-                map.insert("deep_link".to_string(), json!(item.deep_link));
-            }
-            _ => {}
+    let base = serde_json::to_value(item).unwrap_or_else(|_| json!(null));
+    for spec in fields {
+        if let Some(val) = extract_path_value(&base, &spec.path) {
+            map.insert(spec.alias.clone(), val);
         }
     }
     serde_json::Value::Object(map)
@@ -2097,7 +2338,7 @@ fn loops_cache_key(items: &[LoopItem]) -> String {
     format!("loops-{}", loopcloser::util::stable_hash_hex(&joined))
 }
 
-fn output_jsonl_loop_items(meta: &OutputMeta, items: &[LoopItem], fields: Option<&[String]>) {
+fn output_jsonl_loop_items(meta: &OutputMeta, items: &[LoopItem], fields: Option<&[FieldSpec]>) {
     let generated_at = loopcloser::util::now_rfc3339();
     let timezone = loopcloser::util::timezone_offset();
     let duration_ms = meta.started.elapsed().as_millis() as u64;
@@ -2152,7 +2393,7 @@ fn output_jsonl_loop_items(meta: &OutputMeta, items: &[LoopItem], fields: Option
 fn output_jsonl_proposal_summaries(
     meta: &OutputMeta,
     items: &[ProposalSummary],
-    fields: Option<&[String]>,
+    fields: Option<&[FieldSpec]>,
 ) {
     let generated_at = loopcloser::util::now_rfc3339();
     let timezone = loopcloser::util::timezone_offset();
@@ -2243,7 +2484,7 @@ fn build_stream_envelope(
 fn output_json_stream_loops(
     meta: &OutputMeta,
     items: &[LoopItem],
-    fields: Option<&[String]>,
+    fields: Option<&[FieldSpec]>,
     generated_at: &str,
     counts: &serde_json::Value,
 ) {
@@ -2300,7 +2541,7 @@ fn output_json_stream_loops(
 fn output_json_stream_proposals(
     meta: &OutputMeta,
     items: &[ProposalSummary],
-    fields: Option<&[String]>,
+    fields: Option<&[FieldSpec]>,
     total: usize,
 ) {
     let envelope_generated_at = loopcloser::util::now_rfc3339();
@@ -2352,6 +2593,236 @@ fn output_json_stream_proposals(
     maybe_exit_on_warnings(meta);
 }
 
+fn output_json_stream_review(
+    meta: &OutputMeta,
+    report: &loopcloser::types::ReviewReport,
+    stored: &[serde_json::Value],
+) {
+    let total = report.stale.len()
+        + report.waiting.len()
+        + report.duplicates.len()
+        + report.proposals.len()
+        + stored.len();
+    let envelope_generated_at = loopcloser::util::now_rfc3339();
+    let start = json!({
+        "type": "start",
+        "expected": total
+    });
+    let start_envelope = build_stream_envelope(meta, &start, None, &envelope_generated_at);
+    println!("{}", serde_json::to_string(&start_envelope).unwrap_or_else(|_| "{}".to_string()));
+
+    for item in &report.stale {
+        let result = json!({
+            "type": "item",
+            "itemType": "stale",
+            "item": item
+        });
+        let item_id = value_id(item);
+        let envelope = build_stream_envelope(meta, &result, item_id.as_deref(), &envelope_generated_at);
+        println!("{}", serde_json::to_string(&envelope).unwrap_or_else(|_| "{}".to_string()));
+    }
+    for item in &report.waiting {
+        let result = json!({
+            "type": "item",
+            "itemType": "waiting",
+            "item": item
+        });
+        let item_id = value_id(item);
+        let envelope = build_stream_envelope(meta, &result, item_id.as_deref(), &envelope_generated_at);
+        println!("{}", serde_json::to_string(&envelope).unwrap_or_else(|_| "{}".to_string()));
+    }
+    for item in &report.duplicates {
+        let result = json!({
+            "type": "item",
+            "itemType": "duplicate",
+            "item": item
+        });
+        let envelope = build_stream_envelope(meta, &result, None, &envelope_generated_at);
+        println!("{}", serde_json::to_string(&envelope).unwrap_or_else(|_| "{}".to_string()));
+    }
+    for proposal in &report.proposals {
+        let result = json!({
+            "type": "item",
+            "itemType": "proposal",
+            "item": proposal
+        });
+        let envelope = build_stream_envelope(meta, &result, Some(&proposal.id), &envelope_generated_at);
+        println!("{}", serde_json::to_string(&envelope).unwrap_or_else(|_| "{}".to_string()));
+    }
+    for item in stored {
+        let result = json!({
+            "type": "item",
+            "itemType": "storedProposal",
+            "item": item
+        });
+        let item_id = value_id(item);
+        let envelope = build_stream_envelope(meta, &result, item_id.as_deref(), &envelope_generated_at);
+        println!("{}", serde_json::to_string(&envelope).unwrap_or_else(|_| "{}".to_string()));
+    }
+
+    let done = json!({
+        "type": "done",
+        "itemsEmitted": total,
+        "counts": {
+            "stale": report.stale.len(),
+            "waiting": report.waiting.len(),
+            "duplicates": report.duplicates.len(),
+            "proposals": report.proposals.len(),
+            "storedProposals": stored.len()
+        }
+    });
+    let done_envelope = build_stream_envelope(meta, &done, None, &envelope_generated_at);
+    println!("{}", serde_json::to_string(&done_envelope).unwrap_or_else(|_| "{}".to_string()));
+
+    let duration_ms = meta.started.elapsed().as_millis() as u64;
+    log_event(
+        "info",
+        "end",
+        meta.command,
+        meta.trace_id.as_deref(),
+        json!({ "durationMs": duration_ms }),
+    );
+    if let Some(path) = meta.output_last_message.as_deref() {
+        let _ = write_output_last_message(path, &done_envelope);
+    }
+    trace_response(meta.command, meta.trace_id.as_deref(), &done_envelope);
+    maybe_exit_on_warnings(meta);
+}
+
+fn output_json_stream_calendar(meta: &OutputMeta, report: &CalendarReport) {
+    let total = report.missing_followups.len();
+    let envelope_generated_at = loopcloser::util::now_rfc3339();
+    let start = json!({
+        "type": "start",
+        "expected": total
+    });
+    let start_envelope = build_stream_envelope(meta, &start, None, &envelope_generated_at);
+    println!("{}", serde_json::to_string(&start_envelope).unwrap_or_else(|_| "{}".to_string()));
+
+    for item in &report.missing_followups {
+        let result = json!({
+            "type": "item",
+            "itemType": "missingFollowup",
+            "item": item
+        });
+        let envelope = build_stream_envelope(
+            meta,
+            &result,
+            Some(&loop_item_id(item)),
+            &envelope_generated_at,
+        );
+        println!("{}", serde_json::to_string(&envelope).unwrap_or_else(|_| "{}".to_string()));
+    }
+
+    let done = json!({
+        "type": "done",
+        "itemsEmitted": total,
+        "eventsChecked": report.events_checked
+    });
+    let done_envelope = build_stream_envelope(meta, &done, None, &envelope_generated_at);
+    println!("{}", serde_json::to_string(&done_envelope).unwrap_or_else(|_| "{}".to_string()));
+
+    let duration_ms = meta.started.elapsed().as_millis() as u64;
+    log_event(
+        "info",
+        "end",
+        meta.command,
+        meta.trace_id.as_deref(),
+        json!({ "durationMs": duration_ms }),
+    );
+    if let Some(path) = meta.output_last_message.as_deref() {
+        let _ = write_output_last_message(path, &done_envelope);
+    }
+    trace_response(meta.command, meta.trace_id.as_deref(), &done_envelope);
+    maybe_exit_on_warnings(meta);
+}
+
+fn output_json_stream_doctor(meta: &OutputMeta, output: &serde_json::Value) {
+    let envelope_generated_at = loopcloser::util::now_rfc3339();
+    let deps = output.get("dependencies").and_then(|v| v.as_object());
+    let env = output.get("env").and_then(|v| v.as_object());
+    let dep_count = deps.map(|d| d.len()).unwrap_or(0);
+    let env_count = env.map(|e| e.len()).unwrap_or(0);
+    let total = dep_count + env_count + 1;
+    let start = json!({
+        "type": "start",
+        "expected": total
+    });
+    let start_envelope = build_stream_envelope(meta, &start, None, &envelope_generated_at);
+    println!("{}", serde_json::to_string(&start_envelope).unwrap_or_else(|_| "{}".to_string()));
+
+    let summary = json!({
+        "type": "item",
+        "itemType": "summary",
+        "item": {
+            "version": output.get("version"),
+            "dataDir": output.get("dataDir"),
+            "policyPath": output.get("policyPath"),
+            "proposalsCount": output.get("proposalsCount"),
+            "llmProvider": output.get("llmProvider")
+        }
+    });
+    let summary_envelope = build_stream_envelope(meta, &summary, None, &envelope_generated_at);
+    println!("{}", serde_json::to_string(&summary_envelope).unwrap_or_else(|_| "{}".to_string()));
+
+    if let Some(deps) = deps {
+        for (name, value) in deps {
+            let result = json!({
+                "type": "item",
+                "itemType": "dependency",
+                "item": {
+                    "name": name,
+                    "available": value.get("available"),
+                    "version": value.get("version"),
+                    "command": value.get("command")
+                }
+            });
+            let envelope = build_stream_envelope(meta, &result, Some(name), &envelope_generated_at);
+            println!("{}", serde_json::to_string(&envelope).unwrap_or_else(|_| "{}".to_string()));
+        }
+    }
+
+    if let Some(env) = env {
+        for (name, value) in env {
+            let result = json!({
+                "type": "item",
+                "itemType": "env",
+                "item": {
+                    "name": name,
+                    "value": value
+                }
+            });
+            let envelope = build_stream_envelope(meta, &result, Some(name), &envelope_generated_at);
+            println!("{}", serde_json::to_string(&envelope).unwrap_or_else(|_| "{}".to_string()));
+        }
+    }
+
+    let done = json!({
+        "type": "done",
+        "itemsEmitted": total
+    });
+    let done_envelope = build_stream_envelope(meta, &done, None, &envelope_generated_at);
+    println!("{}", serde_json::to_string(&done_envelope).unwrap_or_else(|_| "{}".to_string()));
+
+    let duration_ms = meta.started.elapsed().as_millis() as u64;
+    log_event(
+        "info",
+        "end",
+        meta.command,
+        meta.trace_id.as_deref(),
+        json!({ "durationMs": duration_ms }),
+    );
+    if let Some(path) = meta.output_last_message.as_deref() {
+        let _ = write_output_last_message(path, &done_envelope);
+    }
+    trace_response(meta.command, meta.trace_id.as_deref(), &done_envelope);
+    maybe_exit_on_warnings(meta);
+}
+
+fn value_id(value: &serde_json::Value) -> Option<String> {
+    value.get("id").and_then(|v| v.as_str()).map(|s| s.to_string())
+}
+
 fn parse_since(value: &Option<String>) -> AppResult<Option<DateTime<FixedOffset>>> {
     let since = match value {
         Some(value) if !value.trim().is_empty() => value.trim(),
@@ -2362,40 +2833,131 @@ fn parse_since(value: &Option<String>) -> AppResult<Option<DateTime<FixedOffset>
     Ok(Some(parsed))
 }
 
-fn parse_cursor(value: Option<String>) -> AppResult<usize> {
-    if let Some(raw) = value {
-        if raw.trim().is_empty() {
-            return Ok(0);
-        }
-        return raw
-            .parse::<usize>()
-            .map_err(|_| AppError::validation_field("invalid_cursor", "cursor must be an integer offset", "cursor"));
-    }
-    Ok(0)
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CursorToken {
+    v: u8,
+    kind: String,
+    order: String,
+    id: String,
 }
 
-fn paginate<T: Clone>(
+#[derive(Debug, Clone)]
+enum CursorInput {
+    Offset(usize),
+    ItemId(String),
+    Token(CursorToken),
+}
+
+fn encode_cursor(kind: &str, order: &str, id: &str) -> String {
+    let token = CursorToken {
+        v: 1,
+        kind: kind.to_string(),
+        order: order.to_string(),
+        id: id.to_string(),
+    };
+    let payload = serde_json::to_vec(&token).unwrap_or_default();
+    let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload);
+    format!("lc1:{encoded}")
+}
+
+fn decode_cursor(raw: &str) -> AppResult<Option<CursorToken>> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with("lc1:") {
+        return Ok(None);
+    }
+    let encoded = trimmed.trim_start_matches("lc1:");
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(encoded)
+        .map_err(|_| AppError::validation_field("invalid_cursor", "cursor token invalid", "cursor"))?;
+    let token: CursorToken = serde_json::from_slice(&decoded)
+        .map_err(|_| AppError::validation_field("invalid_cursor", "cursor token invalid", "cursor"))?;
+    Ok(Some(token))
+}
+
+fn parse_cursor_input(value: Option<String>) -> AppResult<Option<CursorInput>> {
+    let raw = match value {
+        Some(value) if !value.trim().is_empty() => value.trim().to_string(),
+        _ => return Ok(None),
+    };
+    if raw.chars().all(|ch| ch.is_ascii_digit()) {
+        let offset = raw
+            .parse::<usize>()
+            .map_err(|_| AppError::validation_field("invalid_cursor", "cursor must be an integer offset", "cursor"))?;
+        return Ok(Some(CursorInput::Offset(offset)));
+    }
+    if let Some(token) = decode_cursor(&raw)? {
+        return Ok(Some(CursorInput::Token(token)));
+    }
+    Ok(Some(CursorInput::ItemId(raw)))
+}
+
+fn paginate_by_id<T: Clone>(
     items: Vec<T>,
     limit: Option<usize>,
     cursor: Option<String>,
-) -> AppResult<(Vec<T>, PageInfo)> {
+    kind: &str,
+    order: &str,
+    id_fn: impl Fn(&T) -> String,
+) -> AppResult<(Vec<T>, PageInfo, Vec<String>)> {
     let total = items.len();
-    let start = parse_cursor(cursor.clone())?;
+    let mut warnings = Vec::new();
+    let cursor_input = parse_cursor_input(cursor.clone())?;
+    let mut cursor_type = None;
+    let start = match cursor_input {
+        None => 0usize,
+        Some(CursorInput::Offset(offset)) => {
+            cursor_type = Some("offset".to_string());
+            offset
+        }
+        Some(CursorInput::ItemId(id)) => {
+            cursor_type = Some("itemId".to_string());
+            if let Some(pos) = items.iter().position(|item| id_fn(item) == id) {
+                pos + 1
+            } else {
+                warnings.push("cursor itemId not found; starting from beginning.".to_string());
+                0
+            }
+        }
+        Some(CursorInput::Token(token)) => {
+            cursor_type = Some("token".to_string());
+            if token.kind != kind {
+                warnings.push("cursor kind mismatch; using itemId only.".to_string());
+            }
+            if token.order != order {
+                warnings.push("cursor order mismatch; results may be inconsistent.".to_string());
+            }
+            let id = token.id;
+            if let Some(pos) = items.iter().position(|item| id_fn(item) == id) {
+                pos + 1
+            } else {
+                warnings.push("cursor itemId not found; starting from beginning.".to_string());
+                0
+            }
+        }
+    };
     let limit = limit.unwrap_or_else(|| total.saturating_sub(start));
     let end = std::cmp::min(start + limit, total);
     let has_more = end < total;
-    let next_cursor = if has_more { Some(end.to_string()) } else { None };
+    let next_cursor = if has_more && end > 0 {
+        let last_id = id_fn(&items[end - 1]);
+        Some(encode_cursor(kind, order, &last_id))
+    } else {
+        None
+    };
+    let next_cursor_type = next_cursor.as_ref().map(|_| "token".to_string());
     let page = PageInfo {
         total,
         limit,
         cursor,
         next_cursor: next_cursor.clone(),
         has_more,
+        cursor_type,
+        next_cursor_type,
     };
     if start >= total {
-        return Ok((Vec::new(), page));
+        return Ok((Vec::new(), page, warnings));
     }
-    Ok((items[start..end].to_vec(), page))
+    Ok((items[start..end].to_vec(), page, warnings))
 }
 
 fn loop_item_timestamp(item: &LoopItem) -> Option<DateTime<FixedOffset>> {
@@ -2467,13 +3029,27 @@ fn counts_from_items(items: &[LoopItem]) -> serde_json::Value {
     let mut github_issues = 0usize;
     let mut things_waiting = 0usize;
     let mut calendar_followups = 0usize;
+    let mut external_total = 0usize;
+    let mut external_sources: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
     for item in items {
         match item.source.as_str() {
             "github/pr" => github_prs += 1,
             "github/issue" => github_issues += 1,
             "things/waiting" => things_waiting += 1,
             "calendar/followup" => calendar_followups += 1,
-            _ => {}
+            _ => {
+                if let Some(rest) = item.source.strip_prefix("external/") {
+                    external_total += 1;
+                    let entry = external_sources
+                        .entry(rest.to_string())
+                        .or_insert_with(|| json!(0));
+                    if let Some(count) = entry.as_u64() {
+                        *entry = json!(count + 1);
+                    } else {
+                        *entry = json!(1);
+                    }
+                }
+            }
         }
     }
     let mut counts = serde_json::Map::new();
@@ -2484,6 +3060,15 @@ fn counts_from_items(items: &[LoopItem]) -> serde_json::Value {
         "calendar_missing_followups".to_string(),
         json!(calendar_followups),
     );
+    if external_total > 0 {
+        counts.insert("external_total".to_string(), json!(external_total));
+    }
+    if !external_sources.is_empty() {
+        counts.insert(
+            "external_sources".to_string(),
+            serde_json::Value::Object(external_sources),
+        );
+    }
     serde_json::Value::Object(counts)
 }
 
@@ -2840,11 +3425,13 @@ fn agent_help_payload() -> serde_json::Value {
             "supportsOutputSchema": true,
             "supportsJsonStream": true,
             "supportsSchemaList": true,
+            "supportsSchemaVariant": true,
             "supportsLogging": true,
             "supportsConfig": true,
             "supportsOutputLastMessage": true,
             "supportsFailOnWarnings": true,
             "supportsFieldProjection": true,
+            "supportsFieldAliases": true,
             "supportsOrder": true,
             "supportsTracing": true,
             "supportsCacheKeys": true,
@@ -2868,7 +3455,7 @@ fn agent_help_payload() -> serde_json::Value {
             {"name": "calendar", "summary": "Calendar follow-up report", "examples": ["lc calendar --lookback-days 3"]},
             {"name": "proposals", "summary": "Proposal lifecycle", "examples": ["lc proposals list", "lc proposals prune --dry-run"]},
             {"name": "schemas", "summary": "List available schemas", "examples": ["lc schemas"]},
-            {"name": "policy", "summary": "Policy file access + lint", "examples": ["lc policy --show", "lc policy --lint"]},
+            {"name": "policy", "summary": "Policy file access + lint", "examples": ["lc policy --show", "lc policy --lint", "lc policy --explain \"<text>\""]},
             {"name": "doctor", "summary": "Diagnostics", "examples": ["lc doctor"]},
             {"name": "agent-help", "summary": "Machine-readable help", "examples": ["lc agent-help"]},
             {"name": "config", "summary": "Resolved config", "examples": ["lc config"]},
@@ -2900,7 +3487,9 @@ fn agent_help_schema() -> serde_json::Value {
             "limit": { "type": "integer" },
             "cursor": { "type": ["string", "null"] },
             "nextCursor": { "type": ["string", "null"] },
-            "hasMore": { "type": "boolean" }
+            "hasMore": { "type": "boolean" },
+            "cursorType": { "type": ["string", "null"] },
+            "nextCursorType": { "type": ["string", "null"] }
         },
         "required": ["total", "limit", "hasMore"]
     });
@@ -2909,7 +3498,9 @@ fn agent_help_schema() -> serde_json::Value {
         "properties": {
             "hit": { "type": "boolean" },
             "ageSeconds": { "type": ["integer", "null"] },
-            "ttlSeconds": { "type": ["integer", "null"] }
+            "ttlSeconds": { "type": ["integer", "null"] },
+            "stale": { "type": ["boolean", "null"] },
+            "lastUpdatedAt": { "type": ["string", "null"] }
         },
         "required": ["hit"]
     });
@@ -2933,6 +3524,8 @@ fn agent_help_schema() -> serde_json::Value {
             "key": { "type": "string" },
             "ageSeconds": { "type": "integer" },
             "ttlSeconds": { "type": "integer" },
+            "stale": { "type": "boolean" },
+            "lastUpdatedAt": { "type": "string" },
             "sources": cache_sources_schema
         },
         "required": ["key"]
@@ -3013,6 +3606,7 @@ fn agent_help_schema() -> serde_json::Value {
         "properties": {
             "type": { "type": "string", "enum": ["start", "item", "done"] },
             "expected": { "type": "integer" },
+            "itemType": { "type": "string" },
             "item": { "type": "object" },
             "itemsEmitted": { "type": "integer" },
             "generated_at": { "type": "string" },
@@ -3056,6 +3650,7 @@ fn agent_help_schema() -> serde_json::Value {
                 stream_event_schema.clone()
             ]
         })),
+        "loops.stream": envelope(stream_event_schema.clone()),
         "brief": envelope(json!({
             "type": "object",
             "properties": {
@@ -3073,6 +3668,7 @@ fn agent_help_schema() -> serde_json::Value {
             },
             "required": ["report", "storedProposals"]
         })),
+        "review.stream": envelope(stream_event_schema.clone()),
         "calendar": envelope(json!({
             "type": "object",
             "properties": {
@@ -3095,6 +3691,7 @@ fn agent_help_schema() -> serde_json::Value {
                 stream_event_schema.clone()
             ]
         })),
+        "proposals.list.stream": envelope(stream_event_schema.clone()),
         "proposals.show": envelope(proposal_schema),
         "proposals.prune": envelope(json!({
             "type": "object",
@@ -3111,7 +3708,9 @@ fn agent_help_schema() -> serde_json::Value {
                 "path": { "type": "string" },
                 "contents": { "type": "string" },
                 "ok": { "type": "boolean" },
-                "warnings": { "type": "array", "items": { "type": "string" } }
+                "warnings": { "type": "array", "items": { "type": "string" } },
+                "input": { "type": "object" },
+                "matches": { "type": "array" }
             },
             "required": ["path"]
         })),
@@ -3168,6 +3767,8 @@ fn agent_help_schema() -> serde_json::Value {
             },
             "required": ["ok", "version"]
         })),
+        "calendar.stream": envelope(stream_event_schema.clone()),
+        "doctor.stream": envelope(stream_event_schema.clone()),
         "error": json!({
             "type": "object",
             "properties": {
@@ -3268,6 +3869,16 @@ fn schema_for_name(name: &str) -> Option<serde_json::Value> {
 
 fn schema_for_command(command: &Commands) -> Option<serde_json::Value> {
     schema_for_name(command_name(command))
+}
+
+fn schema_for_variant(command: &Commands, variant: SchemaVariant) -> Option<serde_json::Value> {
+    match variant {
+        SchemaVariant::Default => schema_for_command(command),
+        SchemaVariant::Stream => {
+            let name = format!("{}.stream", command_name(command));
+            schema_for_name(&name)
+        }
+    }
 }
 
 fn schema_names() -> Vec<String> {
@@ -3391,6 +4002,28 @@ fn schema_name_from_command(command: &Commands) -> Option<String> {
     }
 }
 
+fn schema_variant_from_command(command: &Commands) -> Option<SchemaVariant> {
+    match command {
+        Commands::Capture(opts) => opts.output.schema_variant,
+        Commands::Apply(opts) => opts.output.schema_variant,
+        Commands::Loops(opts) => opts.output.schema_variant,
+        Commands::Brief(opts) => opts.output.schema_variant,
+        Commands::Review(opts) => opts.output.schema_variant,
+        Commands::Calendar(opts) => opts.output.schema_variant,
+        Commands::Proposals(ProposalsOpts { command }) => match command {
+            ProposalsCommand::List(opts) => opts.output.schema_variant,
+            ProposalsCommand::Show(opts) => opts.output.schema_variant,
+            ProposalsCommand::Prune(opts) => opts.output.schema_variant,
+        },
+        Commands::Schemas(opts) => opts.output.schema_variant,
+        Commands::AgentHelp(opts) => opts.output.schema_variant,
+        Commands::Config(opts) => opts.output.schema_variant,
+        Commands::Doctor(opts) => opts.output.schema_variant,
+        Commands::Policy(opts) => opts.output.schema_variant,
+        Commands::Tui(_) => None,
+    }
+}
+
 fn idempotency_from_command(command: &Commands) -> Option<String> {
     match command {
         Commands::Capture(opts) => opts.idempotency_key.clone(),
@@ -3430,5 +4063,62 @@ fn command_name(command: &Commands) -> &'static str {
         Commands::Doctor(_) => "doctor",
         Commands::Tui(_) => "tui",
         Commands::Policy(_) => "policy",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn field_projection_supports_alias_and_nested_paths() {
+        let fields = parse_fields(
+            &Some("summary:report.stale.title,report.waiting".to_string()),
+            &["report"],
+        )
+        .unwrap()
+        .unwrap();
+        let value = json!({
+            "report": {
+                "stale": [
+                    {"title": "A"},
+                    {"title": "B"}
+                ],
+                "waiting": 2
+            }
+        });
+        let projected = project_value_fields(&value, &fields);
+        assert_eq!(projected.get("summary").unwrap(), &json!(["A", "B"]));
+        assert_eq!(projected.get("report.waiting").unwrap(), &json!(2));
+    }
+
+    #[test]
+    fn cursor_tokens_round_trip() {
+        let token = encode_cursor("loops", "updatedAt", "loop:abc");
+        let decoded = decode_cursor(&token).unwrap().unwrap();
+        assert_eq!(decoded.kind, "loops");
+        assert_eq!(decoded.order, "updatedAt");
+        assert_eq!(decoded.id, "loop:abc");
+    }
+
+    #[test]
+    fn paginate_by_id_uses_token() {
+        let items = vec!["a".to_string(), "b".to_string(), "c".to_string(), "d".to_string()];
+        let cursor = encode_cursor("test", "id", "b");
+        let (paged, page, warnings) =
+            paginate_by_id(items, Some(1), Some(cursor), "test", "id", |item| item.clone())
+                .unwrap();
+        assert!(warnings.is_empty());
+        assert_eq!(paged, vec!["c".to_string()]);
+        let next = page.next_cursor.unwrap();
+        let decoded = decode_cursor(&next).unwrap().unwrap();
+        assert_eq!(decoded.id, "c");
+    }
+
+    #[test]
+    fn schemas_include_stream_variants() {
+        let names = schema_names();
+        assert!(names.contains(&"loops.stream".to_string()));
+        assert!(names.contains(&"proposals.list.stream".to_string()));
     }
 }

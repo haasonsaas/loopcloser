@@ -36,6 +36,14 @@ pub struct PolicyRule {
     pub add_tags: Option<Vec<String>>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PolicyRuleMatch {
+    pub name: String,
+    pub matched_on: Vec<String>,
+    pub add_tags: Vec<String>,
+}
+
 const DEFAULT_POLICY_YAML: &str = "allow_create: false\nallow_deadline: false\nmirror_pr_status: false\nstale_days: 14\nwaiting_days: 7\nrules:\n  - name: waiting-tag\n    if_text_contains: \"waiting on\"\n    add_tags: [\"waiting\"]\n";
 
 const DEFAULT_RULES: &str = "Never create tasks unless explicitly asked\nNever touch deadlines unless asked\nTag waiting if title contains 'waiting on'\nIf a task has a URL to GitHub PR, mirror status in notes\nIf task is older than 14 days and not pinned, propose defer/someday\n";
@@ -84,6 +92,38 @@ impl Policy {
                 }
             }
         }
+    }
+
+    pub fn explain_capture_rules(&self, text: &str, title: Option<&str>) -> Vec<PolicyRuleMatch> {
+        let text_lower = text.to_lowercase();
+        let title_lower = title.unwrap_or("").to_lowercase();
+        let mut matches = Vec::new();
+        for (idx, rule) in self.rules.iter().enumerate() {
+            let mut matched_on = Vec::new();
+            if let Some(needle) = &rule.if_text_contains {
+                if text_lower.contains(&needle.to_lowercase()) {
+                    matched_on.push("text".to_string());
+                }
+            }
+            if let Some(needle) = &rule.if_title_contains {
+                if title_lower.contains(&needle.to_lowercase()) {
+                    matched_on.push("title".to_string());
+                }
+            }
+            if !matched_on.is_empty() {
+                let name = rule
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| format!("rule-{}", idx + 1));
+                let add_tags = rule.add_tags.clone().unwrap_or_default();
+                matches.push(PolicyRuleMatch {
+                    name,
+                    matched_on,
+                    add_tags,
+                });
+            }
+        }
+        matches
     }
 }
 

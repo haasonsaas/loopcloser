@@ -29,7 +29,7 @@ pub fn run_tui(policy: &Policy, opts: TuiOptions) -> AppResult<()> {
     let mut terminal = Terminal::new(backend)?;
 
     let mut last_refresh = Instant::now();
-    let (mut report, _) = build_loops(
+    let (mut report, _, _) = build_loops(
         policy,
         LoopsOptions {
             include_gh: opts.include_gh,
@@ -81,7 +81,7 @@ pub fn run_tui(policy: &Policy, opts: TuiOptions) -> AppResult<()> {
                 match key.code {
                     KeyCode::Char('q') => break,
                     KeyCode::Char('r') => {
-                        let (fresh, _) = build_loops(
+                        let (fresh, _, _) = build_loops(
                             policy,
                             LoopsOptions {
                                 include_gh: opts.include_gh,
@@ -100,7 +100,7 @@ pub fn run_tui(policy: &Policy, opts: TuiOptions) -> AppResult<()> {
         }
 
         if last_refresh.elapsed().as_secs() > 300 {
-            let (fresh, _) = build_loops(
+            let (fresh, _, _) = build_loops(
                 policy,
                 LoopsOptions {
                     include_gh: opts.include_gh,

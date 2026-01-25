@@ -2,6 +2,7 @@ use crate::calendar::build_calendar_report;
 use crate::errors::AppResult;
 use crate::gh::{list_assigned_issues, list_review_requests, CacheStatus};
 use crate::policy::Policy;
+use crate::sources::load_external_sources;
 use crate::things::{export_data, TaskRecord};
 use crate::types::{LoopItem, LoopReport};
 
@@ -39,10 +40,14 @@ pub struct LoopsCacheStatus {
     pub github_assigned_issues: Option<CacheStatus>,
 }
 
-pub fn build_loops(_policy: &Policy, opts: LoopsOptions) -> AppResult<(LoopReport, LoopsCacheStatus)> {
+pub fn build_loops(
+    _policy: &Policy,
+    opts: LoopsOptions,
+) -> AppResult<(LoopReport, LoopsCacheStatus, Vec<String>)> {
     let mut items: Vec<LoopItem> = Vec::new();
     let mut counts = serde_json::Map::new();
     let mut cache = LoopsCacheStatus::default();
+    let mut warnings = Vec::new();
 
     if opts.include_gh {
         let pulls = list_review_requests()?;
@@ -109,6 +114,22 @@ pub fn build_loops(_policy: &Policy, opts: LoopsOptions) -> AppResult<(LoopRepor
         }
     }
 
+    let external = load_external_sources()?;
+    if !external.items.is_empty() {
+        for item in external.items {
+            items.push(item);
+        }
+    }
+    if !external.counts.is_empty() {
+        counts.insert("external_sources".to_string(), serde_json::Value::Object(external.counts));
+    }
+    if external.total > 0 {
+        counts.insert("external_total".to_string(), json!(external.total));
+    }
+    if !external.warnings.is_empty() {
+        warnings.extend(external.warnings);
+    }
+
     Ok((
         LoopReport {
             generated_at: now_rfc3339(),
@@ -116,6 +137,7 @@ pub fn build_loops(_policy: &Policy, opts: LoopsOptions) -> AppResult<(LoopRepor
             counts: serde_json::Value::Object(counts),
         },
         cache,
+        warnings,
     ))
 }
 

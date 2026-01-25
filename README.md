@@ -47,6 +47,13 @@ Lint it:
 lc policy --lint
 ```
 
+Explain which rules match:
+
+```bash
+lc policy --explain "waiting on Bob"
+lc policy --explain '{"text":"waiting on Bob","title":"Follow up"}'
+```
+
 ## Core commands
 
 Capture text and propose edits (no writes without `--apply`):
@@ -215,6 +222,9 @@ JSON streaming (start/item/done envelopes):
 ```bash
 lc loops --json-stream
 lc proposals list --json-stream
+lc review --json-stream
+lc calendar --json-stream
+lc doctor --json-stream
 ```
 
 Envelope shape (truncated):
@@ -249,7 +259,7 @@ Envelope shape (truncated):
 }
 ```
 
-`cache` is populated for `lc loops` to provide a stable key, age/TTL, and per-source cache signals.
+`cache` is populated for `lc loops` to provide a stable key, age/TTL, stale flag, and per-source cache signals.
 
 ## Pagination / cursors
 
@@ -262,6 +272,7 @@ lc proposals list --limit 50 --cursor 50
 ```
 
 Page metadata is returned in the envelope `page` object.
+`nextCursor` is a stable token (prefix `lc1:`) based on item IDs and sort order.
 
 ## Ordering + field projection
 
@@ -270,6 +281,13 @@ lc loops --order updated-at
 lc proposals list --order created-at
 lc loops --fields source,title,url,itemId
 lc proposals list --fields id,summary,created_at
+```
+
+Nested fields + aliases (dot paths + `alias:path`):
+
+```bash
+lc review --fields titles:report.stale.title,waiting:report.waiting
+lc loops --fields id:itemId,meta.updatedAt,title
 ```
 
 ## Idempotency + trace IDs
@@ -370,3 +388,30 @@ Schema name override:
 ```bash
 lc loops --output-schema /tmp/schema.json --schema-name error
 ```
+
+Schema variant (stream):
+
+```bash
+lc loops --output-schema /tmp/loops.stream.schema.json --schema-variant stream
+```
+
+## External loop sources (optional)
+
+Drop JSON files into:
+
+- macOS: `~/Library/Application Support/loopcloser/sources.d/*.json`
+- Linux: `~/.config/loopcloser/sources.d/*.json`
+
+Example file:
+
+```json
+{
+  "name": "jira",
+  "command": "jira issues --json",
+  "items": [
+    {"title": "Static item", "url": "https://...", "meta": {"priority": "p1"}}
+  ]
+}
+```
+
+Command output should be a JSON array of `LoopItem` objects or `{ \"items\": [...] }`.
