@@ -125,3 +125,16 @@ pub fn checklist_to_notes(items: &[String]) -> Vec<String> {
         })
         .collect()
 }
+
+pub fn stable_hash64(input: &str) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in input.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+pub fn stable_hash_hex(input: &str) -> String {
+    format!("{:016x}", stable_hash64(input))
+}

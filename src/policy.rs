@@ -87,6 +87,46 @@ impl Policy {
     }
 }
 
+pub fn lint_policy(policy: &Policy) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if policy.stale_days <= 0 {
+        warnings.push("stale_days should be > 0".to_string());
+    }
+    if policy.waiting_days <= 0 {
+        warnings.push("waiting_days should be > 0".to_string());
+    }
+    if policy.rules.is_empty() {
+        warnings.push("no policy rules defined".to_string());
+    }
+    let mut names = std::collections::HashSet::new();
+    for (idx, rule) in policy.rules.iter().enumerate() {
+        let rule_name = rule
+            .name
+            .clone()
+            .unwrap_or_else(|| format!("rule-{}", idx + 1));
+        if !names.insert(rule_name.clone()) {
+            warnings.push(format!("duplicate rule name: {}", rule_name));
+        }
+        if rule.if_text_contains.as_ref().map(|s| s.trim().is_empty()).unwrap_or(true)
+            && rule
+                .if_title_contains
+                .as_ref()
+                .map(|s| s.trim().is_empty())
+                .unwrap_or(true)
+        {
+            warnings.push(format!("rule '{}' has no match condition", rule_name));
+        }
+        if let Some(tags) = &rule.add_tags {
+            if tags.is_empty() {
+                warnings.push(format!("rule '{}' has empty add_tags", rule_name));
+            }
+        } else {
+            warnings.push(format!("rule '{}' has no add_tags", rule_name));
+        }
+    }
+    warnings
+}
+
 fn resolve_policy_path(path_override: Option<PathBuf>) -> AppResult<PathBuf> {
     if let Some(path) = path_override {
         return Ok(path);

@@ -33,14 +33,16 @@ pub struct LoopsOptions {
     pub calendar_lookback_days: i64,
 }
 
-pub fn build_loops(_policy: &Policy, opts: LoopsOptions) -> AppResult<LoopReport> {
+pub fn build_loops(_policy: &Policy, opts: LoopsOptions) -> AppResult<(LoopReport, bool)> {
     let mut items: Vec<LoopItem> = Vec::new();
     let mut counts = serde_json::Map::new();
+    let mut gh_cache_hit = false;
 
     if opts.include_gh {
         let pulls = list_review_requests()?;
-        counts.insert("github_prs".to_string(), json!(pulls.len()));
-        for pr in pulls {
+        gh_cache_hit |= pulls.cache_hit;
+        counts.insert("github_prs".to_string(), json!(pulls.value.len()));
+        for pr in pulls.value {
             let repo = pr
                 .repository
                 .as_ref()
@@ -61,8 +63,9 @@ pub fn build_loops(_policy: &Policy, opts: LoopsOptions) -> AppResult<LoopReport
         }
 
         let issues = list_assigned_issues()?;
-        counts.insert("github_issues".to_string(), json!(issues.len()));
-        for issue in issues {
+        gh_cache_hit |= issues.cache_hit;
+        counts.insert("github_issues".to_string(), json!(issues.value.len()));
+        for issue in issues.value {
             let repo = repo_from_github_url(&issue.url);
             let title = match &repo {
                 Some(r) => format!("{} ({})", issue.title, r),
@@ -100,11 +103,14 @@ pub fn build_loops(_policy: &Policy, opts: LoopsOptions) -> AppResult<LoopReport
         }
     }
 
-    Ok(LoopReport {
+    Ok((
+        LoopReport {
         generated_at: now_rfc3339(),
         items,
         counts: serde_json::Value::Object(counts),
-    })
+        },
+        gh_cache_hit,
+    ))
 }
 
 fn waiting_tasks(min_days: i64) -> AppResult<Vec<LoopItem>> {

@@ -63,6 +63,12 @@ pub struct GhIssue {
     pub updated_at: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct CacheResult<T> {
+    pub value: T,
+    pub cache_hit: bool,
+}
+
 pub fn ensure_gh() -> AppResult<()> {
     let output = Command::new("gh").arg("--version").output();
     match output {
@@ -74,11 +80,14 @@ pub fn ensure_gh() -> AppResult<()> {
     }
 }
 
-pub fn list_review_requests() -> AppResult<Vec<GhPull>> {
+pub fn list_review_requests() -> AppResult<CacheResult<Vec<GhPull>>> {
     ensure_gh()?;
     if let Some(cached) = read_cache("review_requests")? {
         let pulls: Vec<GhPull> = serde_json::from_str(&cached)?;
-        return Ok(pulls);
+        return Ok(CacheResult {
+            value: pulls,
+            cache_hit: true,
+        });
     }
     let output = Command::new("gh")
         .args([
@@ -108,14 +117,20 @@ pub fn list_review_requests() -> AppResult<Vec<GhPull>> {
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let pulls: Vec<GhPull> = serde_json::from_str(&stdout)?;
     write_cache("review_requests", &stdout)?;
-    Ok(pulls)
+    Ok(CacheResult {
+        value: pulls,
+        cache_hit: false,
+    })
 }
 
-pub fn list_assigned_issues() -> AppResult<Vec<GhIssue>> {
+pub fn list_assigned_issues() -> AppResult<CacheResult<Vec<GhIssue>>> {
     ensure_gh()?;
     if let Some(cached) = read_cache("assigned_issues")? {
         let issues: Vec<GhIssue> = serde_json::from_str(&cached)?;
-        return Ok(issues);
+        return Ok(CacheResult {
+            value: issues,
+            cache_hit: true,
+        });
     }
     let output = Command::new("gh")
         .args([
@@ -145,7 +160,10 @@ pub fn list_assigned_issues() -> AppResult<Vec<GhIssue>> {
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let issues: Vec<GhIssue> = serde_json::from_str(&stdout)?;
     write_cache("assigned_issues", &stdout)?;
-    Ok(issues)
+    Ok(CacheResult {
+        value: issues,
+        cache_hit: false,
+    })
 }
 
 pub fn pr_state_for_url(url: &str) -> AppResult<Option<String>> {

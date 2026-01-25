@@ -8,11 +8,13 @@ LoopCloser is built for agents and automations:
 
 - JSON output by default for every command
 - structured error envelopes (machine-readable `errorCode`, `errorType`, `retryable`) + typed exit codes
-- JSONL + TSV support for list outputs
+- JSONL + TSV support for list outputs (`itemId` included in JSONL)
 - text output only when you explicitly pass `--text` or `--format text`
 - no writes without explicit `--apply` or `lc apply`
 - `lc agent-help` and `lc doctor` for machine-readable metadata and health checks
 - JSON envelope for every command with `apiVersion`, `schemaVersion`, `generatedAt`, `durationMs`, `warnings`, `traceId`
+- cursor-based pagination + field projection for agent token control
+- `--output-last-message` + `--fail-on-warnings` for automation pipelines
 
 ## Install
 
@@ -21,6 +23,8 @@ cargo build --release
 ```
 
 Binary: `target/release/lc`
+
+If you pull updates, rebuild the binary so new subcommands (like `doctor` / `agent-help`) are present.
 
 ## Policy (YAML)
 
@@ -35,6 +39,12 @@ View it:
 
 ```bash
 lc policy --show
+```
+
+Lint it:
+
+```bash
+lc policy --lint
 ```
 
 ## Core commands
@@ -208,12 +218,15 @@ Envelope shape (truncated):
   "idempotencyKey": "key-abc",
   "dryRun": false,
   "warnings": [],
+  "cache": {"key": "loops-...", "hit": true},
   "result": {
     "proposal": {"id": "..."},
     "path": "/path/to/proposal.json"
   }
 }
 ```
+
+`cache` is populated for `lc loops` to provide a stable key and cache-hit signal.
 
 ## Pagination / cursors
 
@@ -226,6 +239,15 @@ lc proposals list --limit 50 --cursor 50
 ```
 
 Page metadata is returned in the envelope `page` object.
+
+## Ordering + field projection
+
+```bash
+lc loops --order updated-at
+lc proposals list --order created-at
+lc loops --fields source,title,url
+lc proposals list --fields id,summary,created_at
+```
 
 ## Idempotency + trace IDs
 
@@ -242,6 +264,26 @@ Trace IDs (echoed in output + logs):
 lc loops --trace-id run-123
 ```
 
+## Output-last-message
+
+Write the final JSON envelope to a file:
+
+```bash
+lc loops --output-last-message /tmp/loops.json
+```
+
+Applies to JSON/JSONL outputs.
+
+## Fail on warnings
+
+Exit non-zero if warnings are present (useful in automation):
+
+```bash
+lc loops --fail-on-warnings
+```
+
+Exit code: `6`.
+
 ## Structured logging
 
 Structured logs to stderr when enabled:
@@ -249,6 +291,14 @@ Structured logs to stderr when enabled:
 ```bash
 LC_LOG_FORMAT=json lc loops
 LC_LOG_FORMAT=text lc apply <proposal-id>
+```
+
+## Request/response tracing
+
+Capture inputs/outputs to disk:
+
+```bash
+LC_TRACE_DIR=./traces lc capture "<text>"
 ```
 
 ## Guardrails (enforced)
