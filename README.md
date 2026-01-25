@@ -11,6 +11,7 @@ LoopCloser is built for agents and automations:
 - text output only when you explicitly pass `--text`
 - no writes without explicit `--apply` or `lc apply`
 - `lc agent-help` and `lc doctor` for machine-readable metadata and health checks
+- JSON envelope for every command: `{ "command", "dryRun", "result" }`
 
 ## Install
 
@@ -179,14 +180,19 @@ Default output is JSON for agent friendliness. Text output is opt-in:
 ```bash
 lc loops --text
 lc brief --text
+lc loops --format text
 ```
 
 Example shape:
 
 ```json
 {
-  "proposal": {"id": "..."},
-  "path": "/path/to/proposal.json"
+  "command": "capture",
+  "dryRun": false,
+  "result": {
+    "proposal": {"id": "..."},
+    "path": "/path/to/proposal.json"
+  }
 }
 ```
 
@@ -218,5 +224,6 @@ Agent metadata + diagnostics:
 
 ```bash
 lc agent-help
+lc agent-help --schema
 lc doctor
 ```

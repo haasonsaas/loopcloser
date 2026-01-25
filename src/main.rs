@@ -1,4 +1,4 @@
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -52,12 +52,21 @@ enum Commands {
 
 #[derive(Args, Clone)]
 struct OutputOpts {
+    /// Output format (json|text)
+    #[arg(long, value_enum)]
+    format: Option<OutputFormat>,
     /// Force JSON output
     #[arg(long)]
     json: bool,
     /// Force text output
     #[arg(long)]
     text: bool,
+}
+
+#[derive(ValueEnum, Clone, Copy)]
+enum OutputFormat {
+    Json,
+    Text,
 }
 
 #[derive(Args, Clone)]
@@ -261,6 +270,9 @@ struct PolicyOpts {
 
 #[derive(Args, Clone)]
 struct AgentHelpOpts {
+    /// Emit schemas instead of capability listing
+    #[arg(long)]
+    schema: bool,
     #[command(flatten)]
     output: OutputOpts,
 }
@@ -302,6 +314,12 @@ fn main() {
 }
 
 fn resolve_output(opts: &OutputOpts) -> OutputMode {
+    if let Some(format) = opts.format {
+        return match format {
+            OutputFormat::Json => OutputMode::Json,
+            OutputFormat::Text => OutputMode::Text,
+        };
+    }
     if opts.text {
         OutputMode::Text
     } else if opts.json {
@@ -385,7 +403,7 @@ fn cmd_apply(opts: ApplyOpts) -> AppResult<()> {
         output_apply_text(&results);
     } else {
         let output = serde_json::json!({ "results": results });
-        output_json_or_text(&output, resolve_output(&opts.output));
+        output_json_or_text("apply", &output, resolve_output(&opts.output), opts.dry_run);
     }
     Ok(())
 }
@@ -405,7 +423,7 @@ fn cmd_loops(opts: LoopsOpts) -> AppResult<()> {
     if resolve_output(&opts.output) == OutputMode::Text {
         output_loops_text(&report);
     } else {
-        output_json_or_text(&report, resolve_output(&opts.output));
+        output_json_or_text("loops", &report, resolve_output(&opts.output), false);
     }
     Ok(())
 }
@@ -433,7 +451,7 @@ fn cmd_brief(opts: BriefOpts) -> AppResult<()> {
             "loops": report,
             "nudge": things_nudge
         });
-        output_json_or_text(&output, resolve_output(&opts.output));
+        output_json_or_text("brief", &output, resolve_output(&opts.output), false);
     }
     Ok(())
 }
@@ -460,7 +478,7 @@ fn cmd_review(opts: ReviewOpts) -> AppResult<()> {
             "report": report_with_ids,
             "storedProposals": stored
         });
-        println!("{}", serde_json::to_string_pretty(&output)?);
+        output_json_or_text("review", &output, resolve_output(&opts.output), false);
     } else {
         output_review_text(&report_with_ids, &stored);
     }
@@ -473,11 +491,8 @@ fn cmd_calendar(opts: CalendarOpts) -> AppResult<()> {
     if resolve_output(&opts.output) == OutputMode::Text {
         output_calendar_text(&report, opts.dry_run);
     } else {
-        let output = serde_json::json!({
-            "dryRun": opts.dry_run,
-            "report": report
-        });
-        output_json_or_text(&output, resolve_output(&opts.output));
+        let output = serde_json::json!({ "report": report });
+        output_json_or_text("calendar", &output, resolve_output(&opts.output), opts.dry_run);
     }
     Ok(())
 }
@@ -501,14 +516,14 @@ fn cmd_proposals_list(opts: ProposalsListOpts) -> AppResult<()> {
     if resolve_output(&opts.output) == OutputMode::Text {
         output_proposals_list_text(&summaries);
     } else {
-        output_json_or_text(&summaries, resolve_output(&opts.output));
+        output_json_or_text("proposals.list", &summaries, resolve_output(&opts.output), false);
     }
     Ok(())
 }
 
 fn cmd_proposals_show(opts: ProposalsShowOpts) -> AppResult<()> {
     let proposal = load_proposal(&opts.proposal_id)?;
-    output_json_or_text(&proposal, resolve_output(&opts.output));
+    output_json_or_text("proposals.show", &proposal, resolve_output(&opts.output), false);
     Ok(())
 }
 
@@ -517,7 +532,7 @@ fn cmd_proposals_prune(opts: ProposalsPruneOpts) -> AppResult<()> {
     if resolve_output(&opts.output) == OutputMode::Text {
         output_proposals_prune_text(&result);
     } else {
-        output_json_or_text(&result, resolve_output(&opts.output));
+        output_json_or_text("proposals.prune", &result, resolve_output(&opts.output), opts.dry_run);
     }
     Ok(())
 }
@@ -544,7 +559,7 @@ fn cmd_policy(opts: PolicyOpts) -> AppResult<()> {
             let contents = std::fs::read_to_string(&path)?;
             output["contents"] = serde_json::Value::String(contents);
         }
-        println!("{}", serde_json::to_string_pretty(&output)?);
+        output_json_or_text("policy", &output, resolve_output(&opts.output), false);
     } else {
         println!("policy: {}", path.display());
         if opts.show {
@@ -556,8 +571,12 @@ fn cmd_policy(opts: PolicyOpts) -> AppResult<()> {
 }
 
 fn cmd_agent_help(opts: AgentHelpOpts) -> AppResult<()> {
-    let payload = agent_help_payload();
-    output_json_or_text(&payload, resolve_output(&opts.output));
+    let payload = if opts.schema {
+        agent_help_schema()
+    } else {
+        agent_help_payload()
+    };
+    output_json_or_text("agent-help", &payload, resolve_output(&opts.output), false);
     Ok(())
 }
 
@@ -596,15 +615,20 @@ fn cmd_doctor(opts: DoctorOpts) -> AppResult<()> {
     if resolve_output(&opts.output) == OutputMode::Text {
         output_doctor_text(&output);
     } else {
-        output_json_or_text(&output, resolve_output(&opts.output));
+        output_json_or_text("doctor", &output, resolve_output(&opts.output), false);
     }
     Ok(())
 }
 
-fn output_json_or_text<T: serde::Serialize>(value: &T, mode: OutputMode) {
+fn output_json_or_text<T: serde::Serialize>(command: &str, value: &T, mode: OutputMode, dry_run: bool) {
     match mode {
         OutputMode::Json => {
-            println!("{}", serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".to_string()))
+            let output = json!({
+                "command": command,
+                "dryRun": dry_run,
+                "result": value
+            });
+            println!("{}", serde_json::to_string_pretty(&output).unwrap_or_else(|_| "{}".to_string()))
         }
         OutputMode::Text => {
             println!("{}", serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".to_string()))
@@ -619,7 +643,7 @@ fn output_capture(proposal: &Proposal, path: &std::path::Path, mode: OutputMode)
                 "proposal": proposal,
                 "path": path
             });
-            println!("{}", serde_json::to_string_pretty(&output).unwrap_or_else(|_| "{}".to_string()));
+            output_json_or_text("capture", &output, mode, false);
         }
         OutputMode::Text => {
             println!(
@@ -645,7 +669,7 @@ fn output_capture_applied(
                 "path": path,
                 "applied": applied
             });
-            println!("{}", serde_json::to_string_pretty(&output).unwrap_or_else(|_| "{}".to_string()));
+            output_json_or_text("capture", &output, mode, false);
         }
         OutputMode::Text => {
             println!(
@@ -818,6 +842,7 @@ fn agent_help_payload() -> serde_json::Value {
         "principles": [
             "json-default-output",
             "structured-errors",
+            "typed-exit-codes",
             "brief-commands",
             "safe-guardrails",
             "bulk-operations",
@@ -847,7 +872,184 @@ fn agent_help_payload() -> serde_json::Value {
         "defaults": {
             "output": "json",
             "safeWrites": true
-        }
+        },
+        "schemaHint": "Run `lc agent-help --schema` for JSON schemas."
+    })
+}
+
+fn agent_help_schema() -> serde_json::Value {
+    let envelope = |result: serde_json::Value| {
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "command": { "type": "string" },
+                "dryRun": { "type": "boolean" },
+                "result": result
+            },
+            "required": ["command", "dryRun", "result"]
+        })
+    };
+
+    let proposal_schema = json!({
+        "type": "object",
+        "properties": {
+            "id": { "type": "string" },
+            "kind": { "type": "string" },
+            "created_at": { "type": "string" },
+            "summary": { "type": "string" },
+            "edits": { "type": "array" },
+            "proposed_tasks": { "type": "array" }
+        },
+        "required": ["id", "kind", "created_at", "summary"]
+    });
+
+    let proposal_summary_schema = json!({
+        "type": "object",
+        "properties": {
+            "id": { "type": "string" },
+            "kind": { "type": "string" },
+            "created_at": { "type": "string" },
+            "summary": { "type": "string" },
+            "path": { "type": "string" },
+            "deep_link": { "type": "string" }
+        },
+        "required": ["id", "kind", "created_at", "summary", "path", "deep_link"]
+    });
+
+    let loop_item_schema = json!({
+        "type": "object",
+        "properties": {
+            "source": { "type": "string" },
+            "title": { "type": "string" },
+            "url": { "type": ["string", "null"] },
+            "meta": { "type": "object" }
+        },
+        "required": ["source", "title", "meta"]
+    });
+
+    let loop_report_schema = json!({
+        "type": "object",
+        "properties": {
+            "generated_at": { "type": "string" },
+            "items": { "type": "array", "items": loop_item_schema.clone() },
+            "counts": { "type": "object" }
+        },
+        "required": ["generated_at", "items", "counts"]
+    });
+
+    let schemas = json!({
+        "capture": envelope(json!({
+            "type": "object",
+            "properties": {
+                "proposal": proposal_schema,
+                "path": { "type": "string" }
+            },
+            "required": ["proposal", "path"]
+        })),
+        "apply": envelope(json!({
+            "type": "object",
+            "properties": {
+                "results": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "proposalId": { "type": "string" },
+                            "result": { "type": "object" },
+                            "error": { "type": "object" }
+                        },
+                        "required": ["proposalId"]
+                    }
+                }
+            },
+            "required": ["results"]
+        })),
+        "loops": envelope(loop_report_schema.clone()),
+        "brief": envelope(json!({
+            "type": "object",
+            "properties": {
+                "thingsBrief": { "type": "object" },
+                "loops": loop_report_schema,
+                "nudge": { "type": "object" }
+            },
+            "required": ["thingsBrief", "loops", "nudge"]
+        })),
+        "review": envelope(json!({
+            "type": "object",
+            "properties": {
+                "report": { "type": "object" },
+                "storedProposals": { "type": "array" }
+            },
+            "required": ["report", "storedProposals"]
+        })),
+        "calendar": envelope(json!({
+            "type": "object",
+            "properties": {
+                "report": {
+                    "type": "object",
+                    "properties": {
+                        "generated_at": { "type": "string" },
+                        "events_checked": { "type": "integer" },
+                        "missing_followups": { "type": "array", "items": loop_item_schema.clone() }
+                    },
+                    "required": ["generated_at", "events_checked", "missing_followups"]
+                }
+            },
+            "required": ["report"]
+        })),
+        "proposals.list": envelope(json!({
+            "type": "array",
+            "items": proposal_summary_schema.clone()
+        })),
+        "proposals.show": envelope(proposal_schema),
+        "proposals.prune": envelope(json!({
+            "type": "object",
+            "properties": {
+                "dry_run": { "type": "boolean" },
+                "deleted": { "type": "array", "items": proposal_summary_schema.clone() },
+                "kept": { "type": "array", "items": proposal_summary_schema.clone() }
+            },
+            "required": ["dry_run", "deleted", "kept"]
+        })),
+        "policy": envelope(json!({
+            "type": "object",
+            "properties": {
+                "path": { "type": "string" },
+                "contents": { "type": "string" }
+            },
+            "required": ["path"]
+        })),
+        "agent-help": envelope(json!({
+            "type": "object",
+            "properties": {
+                "name": { "type": "string" },
+                "version": { "type": "string" },
+                "description": { "type": "string" },
+                "principles": { "type": "array", "items": { "type": "string" } },
+                "commands": { "type": "array" },
+                "env": { "type": "object" }
+            },
+            "required": ["name", "version"]
+        })),
+        "doctor": envelope(json!({
+            "type": "object",
+            "properties": {
+                "ok": { "type": "boolean" },
+                "version": { "type": "string" },
+                "dataDir": { "type": ["string", "null"] },
+                "policyPath": { "type": ["string", "null"] },
+                "proposalsCount": { "type": "integer" },
+                "llmProvider": { "type": "string" },
+                "dependencies": { "type": "object" }
+            },
+            "required": ["ok", "version"]
+        }))
+    });
+
+    json!({
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "schemas": schemas
     })
 }
 
