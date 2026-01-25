@@ -52,7 +52,8 @@ struct OutputOpts {
 #[derive(Args, Clone)]
 struct CaptureOpts {
     /// Raw text input
-    text: Option<String>,
+    #[arg(value_name = "TEXT")]
+    input: Option<String>,
     /// Read text from stdin
     #[arg(long)]
     stdin: bool,
@@ -200,10 +201,10 @@ fn resolve_output(opts: &OutputOpts) -> OutputMode {
 
 fn cmd_capture(opts: CaptureOpts) -> AppResult<()> {
     let policy = Policy::load(opts.policy)?;
-    let input = if opts.stdin || opts.text.is_none() {
+    let input = if opts.stdin || opts.input.is_none() {
         read_stdin().map_err(|err| AppError::Other(err.into()))?
     } else {
-        opts.text.unwrap_or_default()
+        opts.input.unwrap_or_default()
     };
 
     let proposal = capture_text(
