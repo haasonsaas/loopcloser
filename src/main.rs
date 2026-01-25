@@ -29,6 +29,7 @@ use loopcloser::storage::{
 };
 use loopcloser::things::{brief, nudge};
 use loopcloser::tui::{run_tui, TuiOptions};
+use loopcloser::sources::{external_source_schema, validate_sources, SourceValidationResult};
 use loopcloser::types::{ApplyResult, CalendarReport, LoopItem, LoopReport, Proposal, ProposalSummary, PruneResult};
 use loopcloser::util::read_stdin;
 use serde::{Deserialize, Serialize};
@@ -57,6 +58,8 @@ enum Commands {
     Calendar(CalendarOpts),
     /// Proposal lifecycle commands
     Proposals(ProposalsOpts),
+    /// Validate external sources
+    Sources(SourcesOpts),
     /// List available schemas
     Schemas(SchemasOpts),
     /// Agent-friendly metadata and capabilities
@@ -373,6 +376,30 @@ struct SchemasOpts {
 }
 
 #[derive(Args, Clone)]
+struct SourcesOpts {
+    #[command(subcommand)]
+    command: SourcesCommand,
+}
+
+#[derive(Subcommand, Clone)]
+enum SourcesCommand {
+    /// Validate external sources config
+    Validate(SourcesValidateOpts),
+}
+
+#[derive(Args, Clone)]
+struct SourcesValidateOpts {
+    /// Path to a source file or directory (defaults to sources.d)
+    #[arg(long)]
+    path: Option<PathBuf>,
+    /// Fail with error if any source is invalid
+    #[arg(long)]
+    strict: bool,
+    #[command(flatten)]
+    output: OutputOpts,
+}
+
+#[derive(Args, Clone)]
 struct TuiOpts {
     /// Disable GitHub loops
     #[arg(long)]
@@ -551,6 +578,7 @@ fn main() {
         Commands::Review(opts) => cmd_review(opts, started),
         Commands::Calendar(opts) => cmd_calendar(opts, started),
         Commands::Proposals(opts) => cmd_proposals(opts, started),
+        Commands::Sources(opts) => cmd_sources(opts, started),
         Commands::Schemas(opts) => cmd_schemas(opts, started),
         Commands::AgentHelp(opts) => cmd_agent_help(opts, started),
         Commands::Config(opts) => cmd_config(opts, started),
@@ -1499,11 +1527,145 @@ fn cmd_schemas(opts: SchemasOpts, started: Instant) -> AppResult<()> {
     Ok(())
 }
 
-fn external_source_schema() -> AppResult<serde_json::Value> {
-    let contents = include_str!("../schemas/external-source.schema.json");
-    let schema: serde_json::Value =
-        serde_json::from_str(contents).map_err(|err| AppError::validation("schema_parse", &format!("Invalid external source schema: {err}")))?;
-    Ok(schema)
+fn cmd_sources(opts: SourcesOpts, started: Instant) -> AppResult<()> {
+    match opts.command {
+        SourcesCommand::Validate(v) => cmd_sources_validate(v, started),
+    }
+}
+
+fn cmd_sources_validate(opts: SourcesValidateOpts, started: Instant) -> AppResult<()> {
+    let mode = resolve_output(&opts.output);
+    trace_request(
+        "sources.validate",
+        opts.output.trace_id.as_deref(),
+        &json!({
+            "path": opts.path.clone(),
+            "strict": opts.strict,
+            "jsonStream": opts.output.json_stream
+        }),
+    );
+    let (root, results) = validate_sources(opts.path.clone())?;
+    let invalid = results.iter().filter(|item| !item.ok).count();
+    let error_count: usize = results.iter().map(|item| item.errors.len()).sum();
+    let warning_count: usize = results.iter().map(|item| item.warnings.len()).sum();
+    let total = results.len();
+    let valid = total.saturating_sub(invalid);
+    let summary = json!({
+        "ok": invalid == 0,
+        "total": total,
+        "valid": valid,
+        "invalid": invalid,
+        "errors": error_count,
+        "warnings": warning_count
+    });
+
+    let mut warnings = Vec::new();
+    for result in &results {
+        for warning in &result.warnings {
+            warnings.push(format!("{}: {}", result.path.display(), warning));
+        }
+    }
+    let meta = build_meta(
+        "sources.validate",
+        false,
+        &opts.output,
+        &warnings,
+        None,
+        None,
+        None,
+        started,
+    );
+
+    match mode {
+        OutputMode::Text => {
+            println!("Sources root: {}", root.display());
+            println!(
+                "Summary: ok={} total={} valid={} invalid={} errors={} warnings={}",
+                invalid == 0,
+                total,
+                valid,
+                invalid,
+                error_count,
+                warning_count
+            );
+            if results.is_empty() {
+                println!("No sources found.");
+            } else {
+                for result in &results {
+                    let status = if result.ok { "ok" } else { "invalid" };
+                    let name = result.name.as_deref().unwrap_or("-");
+                    println!("- {} [{}] name={}", result.path.display(), status, name);
+                    if !result.errors.is_empty() {
+                        println!("  errors:");
+                        for err in &result.errors {
+                            println!("    - {}", err);
+                        }
+                    }
+                    if !result.warnings.is_empty() {
+                        println!("  warnings:");
+                        for warning in &result.warnings {
+                            println!("    - {}", warning);
+                        }
+                    }
+                }
+            }
+            log_end(&meta);
+        }
+        OutputMode::Tsv => {
+            println!("path\tname\tok\terrors\twarnings");
+            for result in &results {
+                let name = result.name.as_deref().unwrap_or("");
+                let errors = result
+                    .errors
+                    .join(" | ")
+                    .replace('\t', " ")
+                    .replace('\n', " ")
+                    .replace('\r', " ");
+                let warnings = result
+                    .warnings
+                    .join(" | ")
+                    .replace('\t', " ")
+                    .replace('\n', " ")
+                    .replace('\r', " ");
+                let path = result
+                    .path
+                    .display()
+                    .to_string()
+                    .replace('\t', " ")
+                    .replace('\n', " ")
+                    .replace('\r', " ");
+                let name = name.replace('\t', " ").replace('\n', " ").replace('\r', " ");
+                println!(
+                    "{}\t{}\t{}\t{}\t{}",
+                    path,
+                    name,
+                    result.ok,
+                    errors,
+                    warnings
+                );
+            }
+            log_end(&meta);
+        }
+        OutputMode::Json => {
+            let output = json!({
+                "root": root,
+                "results": results,
+                "summary": summary
+            });
+            output_json_or_text(&meta, &output, mode);
+        }
+        OutputMode::Jsonl => {
+            output_jsonl_values(&meta, &results);
+        }
+        OutputMode::JsonStream => {
+            output_json_stream_sources(&meta, &results, &summary);
+        }
+    }
+
+    if opts.strict && invalid > 0 {
+        std::process::exit(2);
+    }
+    Ok(())
 }
 
 fn cmd_tui(opts: TuiOpts) -> AppResult<()> {
@@ -2748,6 +2910,55 @@ fn output_json_stream_calendar(meta: &OutputMeta, report: &CalendarReport) {
     maybe_exit_on_warnings(meta);
 }
 
+
+fn output_json_stream_sources(
+    meta: &OutputMeta,
+    results: &[SourceValidationResult],
+    summary: &serde_json::Value,
+) {
+    let total = results.len();
+    let envelope_generated_at = loopcloser::util::now_rfc3339();
+    let start = json!({
+        "type": "start",
+        "expected": total
+    });
+    let start_envelope = build_stream_envelope(meta, &start, None, &envelope_generated_at);
+    println!("{}", serde_json::to_string(&start_envelope).unwrap_or_else(|_| "{}".to_string()));
+
+    for result in results {
+        let item = serde_json::to_value(result).unwrap_or_else(|_| json!(null));
+        let payload = json!({
+            "type": "item",
+            "itemType": "source",
+            "item": item
+        });
+        let item_id = result.path.to_string_lossy().to_string();
+        let envelope = build_stream_envelope(meta, &payload, Some(&item_id), &envelope_generated_at);
+        println!("{}", serde_json::to_string(&envelope).unwrap_or_else(|_| "{}".to_string()));
+    }
+
+    let done = json!({
+        "type": "done",
+        "itemsEmitted": total,
+        "summary": summary
+    });
+    let done_envelope = build_stream_envelope(meta, &done, None, &envelope_generated_at);
+    println!("{}", serde_json::to_string(&done_envelope).unwrap_or_else(|_| "{}".to_string()));
+
+    let duration_ms = meta.started.elapsed().as_millis() as u64;
+    log_event(
+        "info",
+        "end",
+        meta.command,
+        meta.trace_id.as_deref(),
+        json!({ "durationMs": duration_ms }),
+    );
+    if let Some(path) = meta.output_last_message.as_deref() {
+        let _ = write_output_last_message(path, &done_envelope);
+    }
+    trace_response(meta.command, meta.trace_id.as_deref(), &done_envelope);
+    maybe_exit_on_warnings(meta);
+}
 fn output_json_stream_doctor(meta: &OutputMeta, output: &serde_json::Value) {
     let envelope_generated_at = loopcloser::util::now_rfc3339();
     let deps = output.get("dependencies").and_then(|v| v.as_object());
@@ -3465,6 +3676,7 @@ fn agent_help_payload() -> serde_json::Value {
             {"name": "review", "summary": "Weekly cleanup report", "examples": ["lc review --text"]},
             {"name": "calendar", "summary": "Calendar follow-up report", "examples": ["lc calendar --lookback-days 3"]},
             {"name": "proposals", "summary": "Proposal lifecycle", "examples": ["lc proposals list", "lc proposals prune --dry-run"]},
+            {"name": "sources", "summary": "Validate external sources", "examples": ["lc sources validate", "lc sources validate --path ./sources.d --strict"]},
             {"name": "schemas", "summary": "List available schemas", "examples": ["lc schemas"]},
             {"name": "policy", "summary": "Policy file access + lint", "examples": ["lc policy --show", "lc policy --lint", "lc policy --explain \"<text>\""]},
             {"name": "doctor", "summary": "Diagnostics", "examples": ["lc doctor"]},
@@ -3743,6 +3955,29 @@ fn agent_help_schema() -> serde_json::Value {
             },
             "required": ["name", "version", "apiVersion", "schemaVersion"]
         })),
+        "sources.validate": envelope(json!({
+            "type": "object",
+            "properties": {
+                "root": { "type": "string" },
+                "results": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" },
+                            "name": { "type": ["string", "null"] },
+                            "ok": { "type": "boolean" },
+                            "errors": { "type": "array", "items": { "type": "string" } },
+                            "warnings": { "type": "array", "items": { "type": "string" } }
+                        },
+                        "required": ["path", "ok", "errors", "warnings"]
+                    }
+                },
+                "summary": { "type": "object" }
+            },
+            "required": ["root", "results", "summary"]
+        })),
+        "sources.validate.stream": envelope(stream_event_schema.clone()),
         "schemas": envelope(json!({
             "type": "object",
             "properties": {
@@ -3919,6 +4154,9 @@ fn output_mode_from_command(command: &Commands) -> OutputMode {
             ProposalsCommand::Show(opts) => resolve_output(&opts.output),
             ProposalsCommand::Prune(opts) => resolve_output(&opts.output),
         },
+        Commands::Sources(opts) => match &opts.command {
+            SourcesCommand::Validate(v) => resolve_output(&v.output),
+        },
         Commands::Schemas(opts) => resolve_output(&opts.output),
         Commands::AgentHelp(opts) => resolve_output(&opts.output),
         Commands::Config(opts) => resolve_output(&opts.output),
@@ -3940,6 +4178,9 @@ fn trace_id_from_command(command: &Commands) -> Option<String> {
             ProposalsCommand::List(opts) => opts.output.trace_id.clone(),
             ProposalsCommand::Show(opts) => opts.output.trace_id.clone(),
             ProposalsCommand::Prune(opts) => opts.output.trace_id.clone(),
+        },
+        Commands::Sources(opts) => match &opts.command {
+            SourcesCommand::Validate(v) => v.output.trace_id.clone(),
         },
         Commands::Schemas(opts) => opts.output.trace_id.clone(),
         Commands::AgentHelp(opts) => opts.output.trace_id.clone(),
@@ -3963,6 +4204,9 @@ fn output_last_message_from_command(command: &Commands) -> Option<PathBuf> {
             ProposalsCommand::Show(opts) => opts.output.output_last_message.clone(),
             ProposalsCommand::Prune(opts) => opts.output.output_last_message.clone(),
         },
+        Commands::Sources(opts) => match &opts.command {
+            SourcesCommand::Validate(v) => v.output.output_last_message.clone(),
+        },
         Commands::Schemas(opts) => opts.output.output_last_message.clone(),
         Commands::AgentHelp(opts) => opts.output.output_last_message.clone(),
         Commands::Config(opts) => opts.output.output_last_message.clone(),
@@ -3984,6 +4228,9 @@ fn output_schema_from_command(command: &Commands) -> Option<PathBuf> {
             ProposalsCommand::List(opts) => opts.output.output_schema.clone(),
             ProposalsCommand::Show(opts) => opts.output.output_schema.clone(),
             ProposalsCommand::Prune(opts) => opts.output.output_schema.clone(),
+        },
+        Commands::Sources(opts) => match &opts.command {
+            SourcesCommand::Validate(v) => v.output.output_schema.clone(),
         },
         Commands::Schemas(opts) => opts.output.output_schema.clone(),
         Commands::AgentHelp(opts) => opts.output.output_schema.clone(),
@@ -4007,6 +4254,9 @@ fn schema_name_from_command(command: &Commands) -> Option<String> {
             ProposalsCommand::Show(opts) => opts.output.schema_name.clone(),
             ProposalsCommand::Prune(opts) => opts.output.schema_name.clone(),
         },
+        Commands::Sources(opts) => match &opts.command {
+            SourcesCommand::Validate(v) => v.output.schema_name.clone(),
+        },
         Commands::Schemas(opts) => opts.output.schema_name.clone(),
         Commands::AgentHelp(opts) => opts.output.schema_name.clone(),
         Commands::Config(opts) => opts.output.schema_name.clone(),
@@ -4028,6 +4278,9 @@ fn schema_variant_from_command(command: &Commands) -> Option<SchemaVariant> {
             ProposalsCommand::List(opts) => opts.output.schema_variant,
             ProposalsCommand::Show(opts) => opts.output.schema_variant,
             ProposalsCommand::Prune(opts) => opts.output.schema_variant,
+        },
+        Commands::Sources(opts) => match &opts.command {
+            SourcesCommand::Validate(v) => v.output.schema_variant,
         },
         Commands::Schemas(opts) => opts.output.schema_variant,
         Commands::AgentHelp(opts) => opts.output.schema_variant,
@@ -4070,6 +4323,9 @@ fn command_name(command: &Commands) -> &'static str {
             ProposalsCommand::List(_) => "proposals.list",
             ProposalsCommand::Show(_) => "proposals.show",
             ProposalsCommand::Prune(_) => "proposals.prune",
+        },
+        Commands::Sources(opts) => match opts.command {
+            SourcesCommand::Validate(_) => "sources.validate",
         },
         Commands::Schemas(_) => "schemas",
         Commands::AgentHelp(_) => "agent-help",

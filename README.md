@@ -420,3 +420,10 @@ Schema + example files are available in:
 
 - `schemas/external-source.schema.json`
 - `schemas/external-source.example.json`
+
+Validate sources:
+
+```bash
+lc sources validate
+lc sources validate --path ./sources.d --strict
+```
