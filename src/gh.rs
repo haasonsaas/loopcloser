@@ -64,9 +64,16 @@ pub struct GhIssue {
 }
 
 #[derive(Debug, Clone)]
+pub struct CacheStatus {
+    pub hit: bool,
+    pub age_seconds: Option<u64>,
+    pub ttl_seconds: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
 pub struct CacheResult<T> {
     pub value: T,
-    pub cache_hit: bool,
+    pub cache: CacheStatus,
 }
 
 pub fn ensure_gh() -> AppResult<()> {
@@ -82,11 +89,15 @@ pub fn ensure_gh() -> AppResult<()> {
 
 pub fn list_review_requests() -> AppResult<CacheResult<Vec<GhPull>>> {
     ensure_gh()?;
-    if let Some(cached) = read_cache("review_requests")? {
-        let pulls: Vec<GhPull> = serde_json::from_str(&cached)?;
+    if let Some(cached) = read_cache_with_meta("review_requests")? {
+        let pulls: Vec<GhPull> = serde_json::from_str(&cached.value)?;
         return Ok(CacheResult {
             value: pulls,
-            cache_hit: true,
+            cache: CacheStatus {
+                hit: true,
+                age_seconds: Some(cached.age_seconds),
+                ttl_seconds: Some(cached.ttl_seconds),
+            },
         });
     }
     let output = Command::new("gh")
@@ -117,19 +128,28 @@ pub fn list_review_requests() -> AppResult<CacheResult<Vec<GhPull>>> {
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let pulls: Vec<GhPull> = serde_json::from_str(&stdout)?;
     write_cache("review_requests", &stdout)?;
+    let ttl_seconds = cache_ttl_seconds();
     Ok(CacheResult {
         value: pulls,
-        cache_hit: false,
+        cache: CacheStatus {
+            hit: false,
+            age_seconds: None,
+            ttl_seconds,
+        },
     })
 }
 
 pub fn list_assigned_issues() -> AppResult<CacheResult<Vec<GhIssue>>> {
     ensure_gh()?;
-    if let Some(cached) = read_cache("assigned_issues")? {
-        let issues: Vec<GhIssue> = serde_json::from_str(&cached)?;
+    if let Some(cached) = read_cache_with_meta("assigned_issues")? {
+        let issues: Vec<GhIssue> = serde_json::from_str(&cached.value)?;
         return Ok(CacheResult {
             value: issues,
-            cache_hit: true,
+            cache: CacheStatus {
+                hit: true,
+                age_seconds: Some(cached.age_seconds),
+                ttl_seconds: Some(cached.ttl_seconds),
+            },
         });
     }
     let output = Command::new("gh")
@@ -160,9 +180,14 @@ pub fn list_assigned_issues() -> AppResult<CacheResult<Vec<GhIssue>>> {
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let issues: Vec<GhIssue> = serde_json::from_str(&stdout)?;
     write_cache("assigned_issues", &stdout)?;
+    let ttl_seconds = cache_ttl_seconds();
     Ok(CacheResult {
         value: issues,
-        cache_hit: false,
+        cache: CacheStatus {
+            hit: false,
+            age_seconds: None,
+            ttl_seconds,
+        },
     })
 }
 
@@ -237,12 +262,25 @@ fn cache_ttl() -> Duration {
     Duration::from_secs(seconds)
 }
 
+fn cache_ttl_seconds() -> Option<u64> {
+    if !cache_enabled() {
+        return None;
+    }
+    Some(cache_ttl().as_secs())
+}
+
 fn cache_dir() -> AppResult<PathBuf> {
     Ok(data_dir()?.join("gh-cache"))
 }
 
 fn cache_path(key: &str) -> AppResult<PathBuf> {
     Ok(cache_dir()?.join(format!("{key}.json")))
+}
+
+struct CacheEntry {
+    value: String,
+    age_seconds: u64,
+    ttl_seconds: u64,
 }
 
 fn read_cache(key: &str) -> AppResult<Option<String>> {
@@ -263,6 +301,32 @@ fn read_cache(key: &str) -> AppResult<Option<String>> {
     }
     let cached = std::fs::read_to_string(&path)?;
     Ok(Some(cached))
+}
+
+fn read_cache_with_meta(key: &str) -> AppResult<Option<CacheEntry>> {
+    if !cache_enabled() {
+        return Ok(None);
+    }
+    let path = cache_path(key)?;
+    if !path.exists() {
+        return Ok(None);
+    }
+    let ttl = cache_ttl();
+    let metadata = std::fs::metadata(&path)?;
+    let modified = metadata.modified().ok();
+    let age_seconds = modified
+        .and_then(|value| SystemTime::now().duration_since(value).ok())
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    if age_seconds > ttl.as_secs() {
+        return Ok(None);
+    }
+    let cached = std::fs::read_to_string(&path)?;
+    Ok(Some(CacheEntry {
+        value: cached,
+        age_seconds,
+        ttl_seconds: ttl.as_secs(),
+    }))
 }
 
 fn write_cache(key: &str, value: &str) -> AppResult<()> {

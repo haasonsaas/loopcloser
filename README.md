@@ -68,6 +68,12 @@ Loop radar (GitHub + Things + optional calendar):
 lc loops --calendar
 ```
 
+Agent-sized loops:
+
+```bash
+lc loops --max-items 50 --max-age-days 7
+```
+
 Morning brief (Things brief + loops + one nudge):
 
 ```bash
@@ -204,6 +210,13 @@ lc proposals list --format tsv
 
 JSONL emits one envelope per list item (loops / proposals list).
 
+JSON streaming (start/item/done envelopes):
+
+```bash
+lc loops --json-stream
+lc proposals list --json-stream
+```
+
 Envelope shape (truncated):
 
 ```json
@@ -218,7 +231,17 @@ Envelope shape (truncated):
   "idempotencyKey": "key-abc",
   "dryRun": false,
   "warnings": [],
-  "cache": {"key": "loops-...", "sources": {"github": {"reviewRequests": true, "assignedIssues": false}}},
+  "cache": {
+    "key": "loops-...",
+    "ageSeconds": 120,
+    "ttlSeconds": 300,
+    "sources": {
+      "github": {
+        "reviewRequests": {"hit": true, "ageSeconds": 120, "ttlSeconds": 300},
+        "assignedIssues": {"hit": false, "ageSeconds": null, "ttlSeconds": 300}
+      }
+    }
+  },
   "result": {
     "proposal": {"id": "..."},
     "path": "/path/to/proposal.json"
@@ -226,7 +249,7 @@ Envelope shape (truncated):
 }
 ```
 
-`cache` is populated for `lc loops` to provide a stable key and per-source cache signals.
+`cache` is populated for `lc loops` to provide a stable key, age/TTL, and per-source cache signals.
 
 ## Pagination / cursors
 
@@ -331,6 +354,7 @@ Agent metadata + diagnostics:
 lc agent-help
 lc agent-help --schema
 lc agent-help --schema --write
+lc schemas
 lc doctor
 lc config
 ```
@@ -339,4 +363,10 @@ Command schema output for any command:
 
 ```bash
 lc loops --output-schema /tmp/loops.schema.json
+```
+
+Schema name override:
+
+```bash
+lc loops --output-schema /tmp/schema.json --schema-name error
 ```

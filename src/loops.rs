@@ -1,6 +1,6 @@
 use crate::calendar::build_calendar_report;
 use crate::errors::AppResult;
-use crate::gh::{list_assigned_issues, list_review_requests};
+use crate::gh::{list_assigned_issues, list_review_requests, CacheStatus};
 use crate::policy::Policy;
 use crate::things::{export_data, TaskRecord};
 use crate::types::{LoopItem, LoopReport};
@@ -35,8 +35,8 @@ pub struct LoopsOptions {
 
 #[derive(Debug, Clone, Default)]
 pub struct LoopsCacheStatus {
-    pub github_review_requests: Option<bool>,
-    pub github_assigned_issues: Option<bool>,
+    pub github_review_requests: Option<CacheStatus>,
+    pub github_assigned_issues: Option<CacheStatus>,
 }
 
 pub fn build_loops(_policy: &Policy, opts: LoopsOptions) -> AppResult<(LoopReport, LoopsCacheStatus)> {
@@ -46,7 +46,7 @@ pub fn build_loops(_policy: &Policy, opts: LoopsOptions) -> AppResult<(LoopRepor
 
     if opts.include_gh {
         let pulls = list_review_requests()?;
-        cache.github_review_requests = Some(pulls.cache_hit);
+        cache.github_review_requests = Some(pulls.cache.clone());
         counts.insert("github_prs".to_string(), json!(pulls.value.len()));
         for pr in pulls.value {
             let repo = pr
@@ -69,7 +69,7 @@ pub fn build_loops(_policy: &Policy, opts: LoopsOptions) -> AppResult<(LoopRepor
         }
 
         let issues = list_assigned_issues()?;
-        cache.github_assigned_issues = Some(issues.cache_hit);
+        cache.github_assigned_issues = Some(issues.cache.clone());
         counts.insert("github_issues".to_string(), json!(issues.value.len()));
         for issue in issues.value {
             let repo = repo_from_github_url(&issue.url);
