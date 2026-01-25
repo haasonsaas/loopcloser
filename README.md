@@ -129,6 +129,12 @@ LoopCloser flags meetings missing follow-ups when:
 
 ### LLM capture (optional)
 
+LoopCloser auto-detects LLM CLIs in this order:
+
+1. `LC_LLM_CMD` (custom command)
+2. `claude` (Claude Code CLI)
+3. `codex` (OpenAI Codex CLI)
+
 Set `LC_LLM_CMD` to a command that accepts raw text on stdin and returns JSON:
 
 ```json
@@ -148,6 +154,18 @@ Enable it explicitly:
 
 ```bash
 lc capture "<text>" --llm
+```
+
+Claude Code CLI example (auto-detected):
+
+```bash
+claude -p "<prompt>" --output-format json
+```
+
+Codex CLI example (auto-detected):
+
+```bash
+codex exec --output-schema /path/to/schema.json --output-last-message /path/to/out.json --sandbox read-only --skip-git-repo-check "<prompt>"
 ```
 
 ## JSON-first output
