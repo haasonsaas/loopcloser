@@ -10,7 +10,7 @@ use loopcloser::review::{build_review, ReviewOptions};
 use loopcloser::storage::{load_proposal, save_proposal};
 use loopcloser::things::{brief, nudge};
 use loopcloser::tui::{run_tui, TuiOptions};
-use loopcloser::types::{ApplyResult, Proposal};
+use loopcloser::types::{ApplyResult, LoopReport, Proposal};
 use loopcloser::util::read_stdin;
 use serde_json::json;
 
@@ -155,6 +155,9 @@ struct PolicyOpts {
     /// Print policy contents
     #[arg(long)]
     show: bool,
+    /// Override policy file path
+    #[arg(long)]
+    policy: Option<PathBuf>,
     #[command(flatten)]
     output: OutputOpts,
 }
@@ -257,16 +260,20 @@ fn cmd_loops(opts: LoopsOpts) -> AppResult<()> {
             waiting_days: opts.waiting_days,
         },
     )?;
-    output_json_or_text(&report, resolve_output(&opts.output));
+    if resolve_output(&opts.output) == OutputMode::Text {
+        output_loops_text(&report);
+    } else {
+        output_json_or_text(&report, resolve_output(&opts.output));
+    }
     Ok(())
 }
 
 fn cmd_brief(opts: BriefOpts) -> AppResult<()> {
-    let _policy = Policy::load(opts.policy)?;
+    let policy = Policy::load(opts.policy)?;
     let things_brief = brief()?;
     let things_nudge = nudge()?;
     let report = build_loops(
-        &_policy,
+        &policy,
         LoopsOptions {
             include_gh: true,
             include_things: true,
@@ -274,12 +281,16 @@ fn cmd_brief(opts: BriefOpts) -> AppResult<()> {
         },
     )?;
 
-    let output = serde_json::json!({
-        "thingsBrief": things_brief,
-        "loops": report,
-        "nudge": things_nudge
-    });
-    output_json_or_text(&output, resolve_output(&opts.output));
+    if resolve_output(&opts.output) == OutputMode::Text {
+        output_brief_text(&things_brief, &report, &things_nudge);
+    } else {
+        let output = serde_json::json!({
+            "thingsBrief": things_brief,
+            "loops": report,
+            "nudge": things_nudge
+        });
+        output_json_or_text(&output, resolve_output(&opts.output));
+    }
     Ok(())
 }
 
@@ -326,7 +337,7 @@ fn cmd_tui(opts: TuiOpts) -> AppResult<()> {
 }
 
 fn cmd_policy(opts: PolicyOpts) -> AppResult<()> {
-    let path = ensure_policy_file(None)?;
+    let path = ensure_policy_file(opts.policy)?;
     if resolve_output(&opts.output) == OutputMode::Json {
         let mut output = serde_json::json!({"path": path});
         if opts.show {
@@ -407,8 +418,79 @@ fn output_review_text(report: &loopcloser::types::ReviewReport, stored: &[serde_
     println!("Stale tasks: {}", report.stale.len());
     println!("Waiting tasks: {}", report.waiting.len());
     println!("Duplicate groups: {}", report.duplicates.len());
+    if !report.stale.is_empty() {
+        println!("\nStale (top 5):");
+        for item in report.stale.iter().take(5) {
+            if let Some(title) = item.get("title").and_then(|v| v.as_str()) {
+                println!("- {}", title);
+            }
+        }
+    }
+    if !report.waiting.is_empty() {
+        println!("\nWaiting (top 5):");
+        for item in report.waiting.iter().take(5) {
+            if let Some(title) = item.get("title").and_then(|v| v.as_str()) {
+                println!("- {}", title);
+            }
+        }
+    }
     if !stored.is_empty() {
         println!("Stored proposals: {}", stored.len());
+    }
+}
+
+fn output_loops_text(report: &LoopReport) {
+    println!("Loops generated: {}", report.generated_at);
+    println!("Total items: {}", report.items.len());
+    for item in &report.items {
+        let url_suffix = item
+            .url
+            .as_ref()
+            .map(|url| format!(" ({})", url))
+            .unwrap_or_default();
+        println!("- [{}] {}{}", item.source, item.title, url_suffix);
+    }
+}
+
+fn output_brief_text(things_brief: &serde_json::Value, loops: &LoopReport, nudge: &serde_json::Value) {
+    let today_count = things_brief
+        .get("todayCount")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let inbox_count = things_brief
+        .get("inboxCount")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    println!("Things: {} today, {} inbox", today_count, inbox_count);
+
+    if let Some(top) = things_brief.get("todayTop").and_then(|v| v.as_array()) {
+        if !top.is_empty() {
+            println!("Top today:");
+            for item in top.iter().take(3) {
+                if let Some(title) = item.get("title").and_then(|v| v.as_str()) {
+                    println!("- {}", title);
+                }
+            }
+        }
+    }
+
+    println!("\nLoops: {} items", loops.items.len());
+    for item in loops.items.iter().take(5) {
+        println!("- [{}] {}", item.source, item.title);
+    }
+
+    let action = nudge.get("action").and_then(|v| v.as_str()).unwrap_or("none");
+    let reason = nudge.get("reason").and_then(|v| v.as_str());
+    let task_title = nudge
+        .get("task")
+        .and_then(|v| v.get("title"))
+        .and_then(|v| v.as_str());
+    println!("\nNudge: {}", action);
+    if let Some(task) = task_title {
+        println!("Task: {}", task);
+    }
+    if let Some(reason) = reason {
+        println!("Reason: {}", reason);
     }
 }
 
