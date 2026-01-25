@@ -67,6 +67,7 @@ struct OutputOpts {
 enum OutputFormat {
     Json,
     Text,
+    Tsv,
 }
 
 #[derive(Args, Clone)]
@@ -273,6 +274,12 @@ struct AgentHelpOpts {
     /// Emit schemas instead of capability listing
     #[arg(long)]
     schema: bool,
+    /// Write schema to disk
+    #[arg(long)]
+    write: bool,
+    /// Output path for schema
+    #[arg(long)]
+    out: Option<PathBuf>,
     #[command(flatten)]
     output: OutputOpts,
 }
@@ -287,6 +294,7 @@ struct DoctorOpts {
 enum OutputMode {
     Json,
     Text,
+    Tsv,
 }
 
 fn main() {
@@ -318,6 +326,7 @@ fn resolve_output(opts: &OutputOpts) -> OutputMode {
         return match format {
             OutputFormat::Json => OutputMode::Json,
             OutputFormat::Text => OutputMode::Text,
+            OutputFormat::Tsv => OutputMode::Tsv,
         };
     }
     if opts.text {
@@ -403,7 +412,7 @@ fn cmd_apply(opts: ApplyOpts) -> AppResult<()> {
         output_apply_text(&results);
     } else {
         let output = serde_json::json!({ "results": results });
-        output_json_or_text("apply", &output, resolve_output(&opts.output), opts.dry_run);
+        output_json_or_text("apply", &output, resolve_output(&opts.output), opts.dry_run, &[]);
     }
     Ok(())
 }
@@ -420,10 +429,10 @@ fn cmd_loops(opts: LoopsOpts) -> AppResult<()> {
             calendar_lookback_days: opts.calendar_lookback_days,
         },
     )?;
-    if resolve_output(&opts.output) == OutputMode::Text {
-        output_loops_text(&report);
-    } else {
-        output_json_or_text("loops", &report, resolve_output(&opts.output), false);
+    match resolve_output(&opts.output) {
+        OutputMode::Text => output_loops_text(&report),
+        OutputMode::Tsv => output_loops_tsv(&report),
+        OutputMode::Json => output_json_or_text("loops", &report, resolve_output(&opts.output), false, &[]),
     }
     Ok(())
 }
@@ -445,13 +454,15 @@ fn cmd_brief(opts: BriefOpts) -> AppResult<()> {
 
     if resolve_output(&opts.output) == OutputMode::Text {
         output_brief_text(&things_brief, &report, &things_nudge);
+    } else if resolve_output(&opts.output) == OutputMode::Tsv {
+        output_loops_tsv(&report);
     } else {
         let output = serde_json::json!({
             "thingsBrief": things_brief,
             "loops": report,
             "nudge": things_nudge
         });
-        output_json_or_text("brief", &output, resolve_output(&opts.output), false);
+        output_json_or_text("brief", &output, resolve_output(&opts.output), false, &[]);
     }
     Ok(())
 }
@@ -478,7 +489,7 @@ fn cmd_review(opts: ReviewOpts) -> AppResult<()> {
             "report": report_with_ids,
             "storedProposals": stored
         });
-        output_json_or_text("review", &output, resolve_output(&opts.output), false);
+        output_json_or_text("review", &output, resolve_output(&opts.output), false, &[]);
     } else {
         output_review_text(&report_with_ids, &stored);
     }
@@ -492,7 +503,7 @@ fn cmd_calendar(opts: CalendarOpts) -> AppResult<()> {
         output_calendar_text(&report, opts.dry_run);
     } else {
         let output = serde_json::json!({ "report": report });
-        output_json_or_text("calendar", &output, resolve_output(&opts.output), opts.dry_run);
+        output_json_or_text("calendar", &output, resolve_output(&opts.output), opts.dry_run, &[]);
     }
     Ok(())
 }
@@ -513,17 +524,17 @@ fn cmd_proposals_list(opts: ProposalsListOpts) -> AppResult<()> {
         summaries.truncate(limit);
     }
 
-    if resolve_output(&opts.output) == OutputMode::Text {
-        output_proposals_list_text(&summaries);
-    } else {
-        output_json_or_text("proposals.list", &summaries, resolve_output(&opts.output), false);
+    match resolve_output(&opts.output) {
+        OutputMode::Text => output_proposals_list_text(&summaries),
+        OutputMode::Tsv => output_proposals_list_tsv(&summaries),
+        OutputMode::Json => output_json_or_text("proposals.list", &summaries, resolve_output(&opts.output), false, &[]),
     }
     Ok(())
 }
 
 fn cmd_proposals_show(opts: ProposalsShowOpts) -> AppResult<()> {
     let proposal = load_proposal(&opts.proposal_id)?;
-    output_json_or_text("proposals.show", &proposal, resolve_output(&opts.output), false);
+    output_json_or_text("proposals.show", &proposal, resolve_output(&opts.output), false, &[]);
     Ok(())
 }
 
@@ -532,7 +543,7 @@ fn cmd_proposals_prune(opts: ProposalsPruneOpts) -> AppResult<()> {
     if resolve_output(&opts.output) == OutputMode::Text {
         output_proposals_prune_text(&result);
     } else {
-        output_json_or_text("proposals.prune", &result, resolve_output(&opts.output), opts.dry_run);
+        output_json_or_text("proposals.prune", &result, resolve_output(&opts.output), opts.dry_run, &[]);
     }
     Ok(())
 }
@@ -559,7 +570,7 @@ fn cmd_policy(opts: PolicyOpts) -> AppResult<()> {
             let contents = std::fs::read_to_string(&path)?;
             output["contents"] = serde_json::Value::String(contents);
         }
-        output_json_or_text("policy", &output, resolve_output(&opts.output), false);
+        output_json_or_text("policy", &output, resolve_output(&opts.output), false, &[]);
     } else {
         println!("policy: {}", path.display());
         if opts.show {
@@ -576,7 +587,29 @@ fn cmd_agent_help(opts: AgentHelpOpts) -> AppResult<()> {
     } else {
         agent_help_payload()
     };
-    output_json_or_text("agent-help", &payload, resolve_output(&opts.output), false);
+    if opts.schema && opts.write {
+        let path = if let Some(out) = opts.out {
+            out
+        } else {
+            default_schema_path()?
+        };
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&path, serde_json::to_string_pretty(&payload)?)?;
+        if resolve_output(&opts.output) == OutputMode::Text {
+            println!("schema: {}", path.display());
+        } else {
+            let output = json!({
+                "path": path,
+                "schema": payload
+            });
+            output_json_or_text("agent-help", &output, resolve_output(&opts.output), false, &[]);
+        }
+        return Ok(());
+    }
+
+    output_json_or_text("agent-help", &payload, resolve_output(&opts.output), false, &[]);
     Ok(())
 }
 
@@ -615,22 +648,29 @@ fn cmd_doctor(opts: DoctorOpts) -> AppResult<()> {
     if resolve_output(&opts.output) == OutputMode::Text {
         output_doctor_text(&output);
     } else {
-        output_json_or_text("doctor", &output, resolve_output(&opts.output), false);
+        output_json_or_text("doctor", &output, resolve_output(&opts.output), false, &[]);
     }
     Ok(())
 }
 
-fn output_json_or_text<T: serde::Serialize>(command: &str, value: &T, mode: OutputMode, dry_run: bool) {
+fn output_json_or_text<T: serde::Serialize>(
+    command: &str,
+    value: &T,
+    mode: OutputMode,
+    dry_run: bool,
+    warnings: &[String],
+) {
     match mode {
         OutputMode::Json => {
             let output = json!({
                 "command": command,
                 "dryRun": dry_run,
+                "warnings": warnings,
                 "result": value
             });
             println!("{}", serde_json::to_string_pretty(&output).unwrap_or_else(|_| "{}".to_string()))
         }
-        OutputMode::Text => {
+        OutputMode::Text | OutputMode::Tsv => {
             println!("{}", serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".to_string()))
         }
     }
@@ -643,9 +683,9 @@ fn output_capture(proposal: &Proposal, path: &std::path::Path, mode: OutputMode)
                 "proposal": proposal,
                 "path": path
             });
-            output_json_or_text("capture", &output, mode, false);
+            output_json_or_text("capture", &output, mode, false, &proposal.warnings);
         }
-        OutputMode::Text => {
+        OutputMode::Text | OutputMode::Tsv => {
             println!(
                 "proposal: {}\nsummary: {}\npath: {}",
                 proposal.id,
@@ -669,9 +709,9 @@ fn output_capture_applied(
                 "path": path,
                 "applied": applied
             });
-            output_json_or_text("capture", &output, mode, false);
+            output_json_or_text("capture", &output, mode, false, &proposal.warnings);
         }
-        OutputMode::Text => {
+        OutputMode::Text | OutputMode::Tsv => {
             println!(
                 "proposal: {}\nsummary: {}\npath: {}\napplied: {}",
                 proposal.id,
@@ -770,6 +810,21 @@ fn output_proposals_list_text(items: &[ProposalSummary]) {
     }
 }
 
+fn output_proposals_list_tsv(items: &[ProposalSummary]) {
+    println!("id\tkind\tcreated_at\tsummary\tpath\tdeep_link");
+    for item in items {
+        println!(
+            "{}\t{}\t{}\t{}\t{}\t{}",
+            item.id,
+            item.kind.as_str(),
+            item.created_at,
+            item.summary.replace('\t', " "),
+            item.path,
+            item.deep_link
+        );
+    }
+}
+
 fn output_proposals_prune_text(result: &PruneResult) {
     println!(
         "Prune proposals: dry_run={} deleted={} kept={}",
@@ -789,6 +844,14 @@ fn output_loops_text(report: &LoopReport) {
             .map(|url| format!(" ({})", url))
             .unwrap_or_default();
         println!("- [{}] {}{}", item.source, item.title, url_suffix);
+    }
+}
+
+fn output_loops_tsv(report: &LoopReport) {
+    println!("source\ttitle\turl");
+    for item in &report.items {
+        let url = item.url.clone().unwrap_or_default();
+        println!("{}\t{}\t{}", item.source, item.title, url);
     }
 }
 
@@ -1049,6 +1112,7 @@ fn agent_help_schema() -> serde_json::Value {
 
     json!({
         "$schema": "http://json-schema.org/draft-07/schema#",
+        "version": env!("CARGO_PKG_VERSION"),
         "schemas": schemas
     })
 }
@@ -1091,6 +1155,12 @@ fn command_version(cmd: &str, args: &[&str]) -> AppResult<String> {
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let line = stdout.lines().next().unwrap_or("").trim();
     Ok(line.to_string())
+}
+
+fn default_schema_path() -> AppResult<PathBuf> {
+    let dir = data_dir()?.join("schemas");
+    let filename = format!("loopcloser-schemas-v{}.json", env!("CARGO_PKG_VERSION"));
+    Ok(dir.join(filename))
 }
 
 fn command_name(command: &Commands) -> &'static str {
