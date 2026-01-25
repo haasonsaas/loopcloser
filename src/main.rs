@@ -79,6 +79,9 @@ struct OutputOpts {
     /// Exit non-zero if warnings are present
     #[arg(long)]
     fail_on_warnings: bool,
+    /// Write command schema to a file and exit
+    #[arg(long, value_name = "PATH")]
+    output_schema: Option<PathBuf>,
     /// Force JSON output
     #[arg(long)]
     json: bool,
@@ -140,6 +143,9 @@ struct CaptureOpts {
     /// Override policy file path
     #[arg(long)]
     policy: Option<PathBuf>,
+    /// Only include selected fields in JSON output (comma-separated)
+    #[arg(long)]
+    fields: Option<String>,
     #[command(flatten)]
     output: OutputOpts,
 }
@@ -164,6 +170,9 @@ struct ApplyOpts {
     /// Override policy file path
     #[arg(long)]
     policy: Option<PathBuf>,
+    /// Only include selected fields in JSON output (comma-separated)
+    #[arg(long)]
+    fields: Option<String>,
     #[command(flatten)]
     output: OutputOpts,
 }
@@ -230,6 +239,9 @@ struct BriefOpts {
     /// Override policy file path
     #[arg(long)]
     policy: Option<PathBuf>,
+    /// Only include selected fields in JSON output (comma-separated)
+    #[arg(long)]
+    fields: Option<String>,
     #[command(flatten)]
     output: OutputOpts,
 }
@@ -245,6 +257,9 @@ struct ReviewOpts {
     /// Override policy file path
     #[arg(long)]
     policy: Option<PathBuf>,
+    /// Only include selected fields in JSON output (comma-separated)
+    #[arg(long)]
+    fields: Option<String>,
     #[command(flatten)]
     output: OutputOpts,
 }
@@ -427,6 +442,7 @@ fn main() {
     let idempotency_key = idempotency_from_command(&cli.command);
     let output_mode = output_mode_from_command(&cli.command);
     let output_last_message = output_last_message_from_command(&cli.command);
+    let output_schema = output_schema_from_command(&cli.command);
     let dry_run = dry_run_from_command(&cli.command);
 
     log_event(
@@ -436,6 +452,34 @@ fn main() {
         trace_id.as_deref(),
         json!({ "dryRun": dry_run }),
     );
+
+    if let Some(path) = output_schema.as_deref() {
+        let schema = schema_for_command(&cli.command).ok_or_else(|| {
+            AppError::validation_field("schema_not_found", "No schema for command.", "output-schema")
+        });
+        match schema {
+            Ok(schema) => {
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent).ok();
+                }
+                let _ = std::fs::write(path, serde_json::to_string_pretty(&schema).unwrap_or_else(|_| "{}".to_string()));
+                return;
+            }
+            Err(err) => {
+                let output = err.to_output(loopcloser::errors::ErrorMeta {
+                    command: cmd_name,
+                    api_version: API_VERSION,
+                    schema_version: SCHEMA_VERSION,
+                    trace_id: trace_id.clone(),
+                    idempotency_key: idempotency_key.clone(),
+                    dry_run,
+                    started,
+                });
+                emit_error_output(&output, output_mode, output_last_message.as_deref());
+                std::process::exit(err.exit_code());
+            }
+        }
+    }
 
     let result = match cli.command {
         Commands::Capture(opts) => cmd_capture(opts, started),
@@ -588,6 +632,7 @@ fn cmd_capture(opts: CaptureOpts, started: Instant) -> AppResult<()> {
             "llm": opts.llm,
             "stdin": opts.stdin,
             "policy": policy_path,
+            "fields": opts.fields.clone(),
             "input": input.clone()
         }),
     );
@@ -615,11 +660,15 @@ fn cmd_capture(opts: CaptureOpts, started: Instant) -> AppResult<()> {
             },
             &policy,
         )?;
-        let result = json!({
+        let mut result = json!({
             "proposal": &proposal,
             "path": &saved,
             "applied": &applied
         });
+        let fields = parse_fields(&opts.fields, &["proposal", "path", "applied"])?;
+        if let Some(fields) = fields.as_deref() {
+            result = project_object(&result, fields);
+        }
         let meta = build_meta(
             "capture",
             false,
@@ -646,10 +695,14 @@ fn cmd_capture(opts: CaptureOpts, started: Instant) -> AppResult<()> {
             store_idempotency(&key, &store)?;
         }
     } else {
-        let result = json!({
+        let mut result = json!({
             "proposal": &proposal,
             "path": &saved
         });
+        let fields = parse_fields(&opts.fields, &["proposal", "path", "applied"])?;
+        if let Some(fields) = fields.as_deref() {
+            result = project_object(&result, fields);
+        }
         let meta = build_meta(
             "capture",
             false,
@@ -729,7 +782,8 @@ fn cmd_apply(opts: ApplyOpts, started: Instant) -> AppResult<()> {
             "confirm": opts.confirm,
             "dryRun": opts.dry_run,
             "continueOnError": opts.continue_on_error,
-            "policy": opts.policy.clone()
+            "policy": opts.policy.clone(),
+            "fields": opts.fields.clone()
         }),
     );
 
@@ -770,7 +824,11 @@ fn cmd_apply(opts: ApplyOpts, started: Instant) -> AppResult<()> {
             }
         }
     }
-    let output = serde_json::json!({ "results": results });
+    let mut output = serde_json::json!({ "results": results });
+    let fields = parse_fields(&opts.fields, &["results"])?;
+    if let Some(fields) = fields.as_deref() {
+        output = project_object(&output, fields);
+    }
     let meta = build_meta(
         "apply",
         opts.dry_run,
@@ -827,7 +885,7 @@ fn cmd_loops(opts: LoopsOpts, started: Instant) -> AppResult<()> {
         );
     }
     let policy = Policy::load(opts.policy)?;
-    let (report, gh_cache_hit) = build_loops(
+    let (report, cache_status) = build_loops(
         &policy,
         LoopsOptions {
             include_gh: !opts.no_gh,
@@ -853,10 +911,23 @@ fn cmd_loops(opts: LoopsOpts, started: Instant) -> AppResult<()> {
     }
     sort_loops(&mut items, opts.order.unwrap_or(LoopsOrder::UpdatedAt));
     let counts = counts_from_items(&items);
-    let cache = json!({
-        "key": loops_cache_key(&items),
-        "hit": gh_cache_hit
+    let mut cache = json!({
+        "key": loops_cache_key(&items)
     });
+    let mut sources = serde_json::Map::new();
+    let mut github = serde_json::Map::new();
+    if let Some(hit) = cache_status.github_review_requests {
+        github.insert("reviewRequests".to_string(), json!(hit));
+    }
+    if let Some(issues_hit) = cache_status.github_assigned_issues {
+        github.insert("assignedIssues".to_string(), json!(issues_hit));
+    }
+    if !github.is_empty() {
+        sources.insert("github".to_string(), serde_json::Value::Object(github));
+    }
+    if !sources.is_empty() {
+        cache["sources"] = serde_json::Value::Object(sources);
+    }
     let (paged, page) = paginate(items, opts.limit, opts.cursor.clone())?;
 
     let report = LoopReport {
@@ -920,7 +991,8 @@ fn cmd_brief(opts: BriefOpts, started: Instant) -> AppResult<()> {
             "calendarLookbackDays": opts.calendar_lookback_days,
             "noCache": opts.no_cache,
             "cacheTtl": opts.cache_ttl,
-            "policy": opts.policy.clone()
+            "policy": opts.policy.clone(),
+            "fields": opts.fields.clone()
         }),
     );
     if opts.no_cache || opts.cache_ttl.is_some() {
@@ -932,7 +1004,7 @@ fn cmd_brief(opts: BriefOpts, started: Instant) -> AppResult<()> {
     let policy = Policy::load(opts.policy)?;
     let things_brief = brief()?;
     let things_nudge = nudge()?;
-    let (report, _gh_cache_hit) = build_loops(
+    let (report, _cache_status) = build_loops(
         &policy,
         LoopsOptions {
             include_gh: true,
@@ -962,11 +1034,15 @@ fn cmd_brief(opts: BriefOpts, started: Instant) -> AppResult<()> {
         output_loops_tsv(&report);
         log_end(&meta);
     } else {
-        let output = serde_json::json!({
+        let mut output = serde_json::json!({
             "thingsBrief": things_brief,
             "loops": report,
             "nudge": things_nudge
         });
+        let fields = parse_fields(&opts.fields, &["thingsBrief", "loops", "nudge"])?;
+        if let Some(fields) = fields.as_deref() {
+            output = project_object(&output, fields);
+        }
         output_json_or_text(&meta, &output, mode);
     }
     Ok(())
@@ -979,7 +1055,8 @@ fn cmd_review(opts: ReviewOpts, started: Instant) -> AppResult<()> {
         &json!({
             "staleDays": opts.stale_days,
             "waitingDays": opts.waiting_days,
-            "policy": opts.policy.clone()
+            "policy": opts.policy.clone(),
+            "fields": opts.fields.clone()
         }),
     );
     let mode = resolve_output(&opts.output);
@@ -1012,10 +1089,14 @@ fn cmd_review(opts: ReviewOpts, started: Instant) -> AppResult<()> {
     );
 
     if mode == OutputMode::Json || mode == OutputMode::Jsonl {
-        let output = serde_json::json!({
+        let mut output = serde_json::json!({
             "report": report_with_ids,
             "storedProposals": stored
         });
+        let fields = parse_fields(&opts.fields, &["report", "storedProposals"])?;
+        if let Some(fields) = fields.as_deref() {
+            output = project_object(&output, fields);
+        }
         output_json_or_text(&meta, &output, mode);
     } else {
         output_review_text(&report_with_ids, &stored);
@@ -1660,6 +1741,18 @@ fn output_apply_from_value(value: &serde_json::Value) {
     } else {
         println!("{}", serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".to_string()));
     }
+}
+
+fn project_object(value: &serde_json::Value, fields: &[String]) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    if let Some(obj) = value.as_object() {
+        for field in fields {
+            if let Some(val) = obj.get(field) {
+                map.insert(field.clone(), val.clone());
+            }
+        }
+    }
+    serde_json::Value::Object(map)
 }
 
 fn parse_fields(fields: &Option<String>, allowed: &[&str]) -> AppResult<Option<Vec<String>>> {
@@ -2392,6 +2485,7 @@ fn agent_help_payload() -> serde_json::Value {
             "supportsIdempotencyKey": true,
             "supportsDryRun": true,
             "supportsSchemaWrite": true,
+            "supportsOutputSchema": true,
             "supportsLogging": true,
             "supportsConfig": true,
             "supportsOutputLastMessage": true,
@@ -2399,7 +2493,8 @@ fn agent_help_payload() -> serde_json::Value {
             "supportsFieldProjection": true,
             "supportsOrder": true,
             "supportsTracing": true,
-            "supportsCacheKeys": true
+            "supportsCacheKeys": true,
+            "supportsCacheSources": true
         },
         "commands": [
             {"name": "capture", "summary": "Distill text into edits/tasks", "examples": ["lc capture \"<text>\" --llm --create"]},
@@ -2445,13 +2540,27 @@ fn agent_help_schema() -> serde_json::Value {
         },
         "required": ["total", "limit", "hasMore"]
     });
+    let cache_sources_schema = json!({
+        "type": "object",
+        "properties": {
+            "github": {
+                "type": "object",
+                "properties": {
+                    "reviewRequests": { "type": "boolean" },
+                    "assignedIssues": { "type": "boolean" }
+                },
+                "additionalProperties": false
+            }
+        },
+        "additionalProperties": true
+    });
     let cache_schema = json!({
         "type": "object",
         "properties": {
             "key": { "type": "string" },
-            "hit": { "type": "boolean" }
+            "sources": cache_sources_schema
         },
-        "required": ["key", "hit"]
+        "required": ["key"]
     });
     let envelope = |result: serde_json::Value| {
         json!({
@@ -2746,6 +2855,12 @@ fn write_schema_latest(payload: &serde_json::Value) -> AppResult<PathBuf> {
     Ok(path)
 }
 
+fn schema_for_command(command: &Commands) -> Option<serde_json::Value> {
+    let name = command_name(command);
+    let schemas = agent_help_schema();
+    schemas.get("schemas")?.get(name).cloned()
+}
+
 fn output_mode_from_command(command: &Commands) -> OutputMode {
     match command {
         Commands::Capture(opts) => resolve_output(&opts.output),
@@ -2805,6 +2920,27 @@ fn output_last_message_from_command(command: &Commands) -> Option<PathBuf> {
         Commands::Config(opts) => opts.output.output_last_message.clone(),
         Commands::Doctor(opts) => opts.output.output_last_message.clone(),
         Commands::Policy(opts) => opts.output.output_last_message.clone(),
+        Commands::Tui(_) => None,
+    }
+}
+
+fn output_schema_from_command(command: &Commands) -> Option<PathBuf> {
+    match command {
+        Commands::Capture(opts) => opts.output.output_schema.clone(),
+        Commands::Apply(opts) => opts.output.output_schema.clone(),
+        Commands::Loops(opts) => opts.output.output_schema.clone(),
+        Commands::Brief(opts) => opts.output.output_schema.clone(),
+        Commands::Review(opts) => opts.output.output_schema.clone(),
+        Commands::Calendar(opts) => opts.output.output_schema.clone(),
+        Commands::Proposals(ProposalsOpts { command }) => match command {
+            ProposalsCommand::List(opts) => opts.output.output_schema.clone(),
+            ProposalsCommand::Show(opts) => opts.output.output_schema.clone(),
+            ProposalsCommand::Prune(opts) => opts.output.output_schema.clone(),
+        },
+        Commands::AgentHelp(opts) => opts.output.output_schema.clone(),
+        Commands::Config(opts) => opts.output.output_schema.clone(),
+        Commands::Doctor(opts) => opts.output.output_schema.clone(),
+        Commands::Policy(opts) => opts.output.output_schema.clone(),
         Commands::Tui(_) => None,
     }
 }

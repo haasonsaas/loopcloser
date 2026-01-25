@@ -33,14 +33,20 @@ pub struct LoopsOptions {
     pub calendar_lookback_days: i64,
 }
 
-pub fn build_loops(_policy: &Policy, opts: LoopsOptions) -> AppResult<(LoopReport, bool)> {
+#[derive(Debug, Clone, Default)]
+pub struct LoopsCacheStatus {
+    pub github_review_requests: Option<bool>,
+    pub github_assigned_issues: Option<bool>,
+}
+
+pub fn build_loops(_policy: &Policy, opts: LoopsOptions) -> AppResult<(LoopReport, LoopsCacheStatus)> {
     let mut items: Vec<LoopItem> = Vec::new();
     let mut counts = serde_json::Map::new();
-    let mut gh_cache_hit = false;
+    let mut cache = LoopsCacheStatus::default();
 
     if opts.include_gh {
         let pulls = list_review_requests()?;
-        gh_cache_hit |= pulls.cache_hit;
+        cache.github_review_requests = Some(pulls.cache_hit);
         counts.insert("github_prs".to_string(), json!(pulls.value.len()));
         for pr in pulls.value {
             let repo = pr
@@ -63,7 +69,7 @@ pub fn build_loops(_policy: &Policy, opts: LoopsOptions) -> AppResult<(LoopRepor
         }
 
         let issues = list_assigned_issues()?;
-        gh_cache_hit |= issues.cache_hit;
+        cache.github_assigned_issues = Some(issues.cache_hit);
         counts.insert("github_issues".to_string(), json!(issues.value.len()));
         for issue in issues.value {
             let repo = repo_from_github_url(&issue.url);
@@ -105,11 +111,11 @@ pub fn build_loops(_policy: &Policy, opts: LoopsOptions) -> AppResult<(LoopRepor
 
     Ok((
         LoopReport {
-        generated_at: now_rfc3339(),
-        items,
-        counts: serde_json::Value::Object(counts),
+            generated_at: now_rfc3339(),
+            items,
+            counts: serde_json::Value::Object(counts),
         },
-        gh_cache_hit,
+        cache,
     ))
 }
 

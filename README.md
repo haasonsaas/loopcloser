@@ -218,7 +218,7 @@ Envelope shape (truncated):
   "idempotencyKey": "key-abc",
   "dryRun": false,
   "warnings": [],
-  "cache": {"key": "loops-...", "hit": true},
+  "cache": {"key": "loops-...", "sources": {"github": {"reviewRequests": true, "assignedIssues": false}}},
   "result": {
     "proposal": {"id": "..."},
     "path": "/path/to/proposal.json"
@@ -226,7 +226,7 @@ Envelope shape (truncated):
 }
 ```
 
-`cache` is populated for `lc loops` to provide a stable key and cache-hit signal.
+`cache` is populated for `lc loops` to provide a stable key and per-source cache signals.
 
 ## Pagination / cursors
 
@@ -333,4 +333,10 @@ lc agent-help --schema
 lc agent-help --schema --write
 lc doctor
 lc config
+```
+
+Command schema output for any command:
+
+```bash
+lc loops --output-schema /tmp/loops.schema.json
 ```

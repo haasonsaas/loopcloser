@@ -183,6 +183,10 @@ fn run_codex(text: &str) -> AppResult<LlmCapture> {
         "Convert the input text into JSON matching the provided schema. Output ONLY JSON.\n\nInput:\n{}",
         text
     );
+    let fallback_prompt = format!(
+        "Convert the input text into JSON with keys: title, notes, tags, urls, project, area, checklist, tasks. Output ONLY JSON.\n\nInput:\n{}",
+        text
+    );
 
     let output = Command::new("codex")
         .args([
@@ -211,6 +215,9 @@ fn run_codex(text: &str) -> AppResult<LlmCapture> {
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        if looks_like_flag_error(&stderr) {
+            return run_codex_fallback(&fallback_prompt);
+        }
         return Err(AppError::external("llm_cmd", &stderr));
     }
 
@@ -221,6 +228,40 @@ fn run_codex(text: &str) -> AppResult<LlmCapture> {
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
         parse_llm_output(&stdout)
     }
+}
+
+fn run_codex_fallback(prompt: &str) -> AppResult<LlmCapture> {
+    let output = Command::new("codex")
+        .args([
+            "exec",
+            "--sandbox",
+            "read-only",
+            "--ask-for-approval",
+            "on-request",
+            "--skip-git-repo-check",
+            prompt,
+        ])
+        .output();
+
+    let output = match output {
+        Ok(output) => output,
+        Err(_) => return Err(AppError::external("llm_cmd", "Failed to run codex CLI")),
+    };
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        return Err(AppError::external("llm_cmd", &stderr));
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    parse_llm_output(&stdout)
+}
+
+fn looks_like_flag_error(stderr: &str) -> bool {
+    let lowered = stderr.to_lowercase();
+    lowered.contains("unknown option")
+        || lowered.contains("unknown flag")
+        || lowered.contains("unexpected argument")
 }
 
 fn parse_llm_output(raw: &str) -> AppResult<LlmCapture> {
